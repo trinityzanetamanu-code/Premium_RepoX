@@ -11,8 +11,10 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
-class RebahinProvider : MainAPI() {
-    override var mainUrl = "https://rebahinxxi3.mom"
+class RebahinProvider internal constructor(private val browser: RebahinBrowser?) : MainAPI() {
+    constructor() : this(null)
+
+    override var mainUrl = REBAHIN_HOME_URL
     override var name = "Rebahin"
     override val hasMainPage = true
     override var lang = "id"
@@ -69,10 +71,16 @@ class RebahinProvider : MainAPI() {
     }
 
     private suspend fun page(url: String, referer: String = mainUrl): Document {
+        if (browser?.canRead(url) == true) {
+            val page = browser.read(url)
+            return Jsoup.parse(page.html, page.url)
+        }
         val response = app.get(url, referer = referer, timeout = 15L)
         return response.okhttpResponse.use {
             if (response.headers["cf-mitigated"] == "challenge") {
-                throw ErrorLoadingException("Rebahin meminta verifikasi akses (HTTP ${response.code}).")
+                val error = if (browser?.handles(url) == true) browser.verificationRequired() else
+                    ErrorLoadingException("Rebahin meminta verifikasi akses (HTTP ${response.code}).")
+                throw error
             }
             if (!response.isSuccessful) throw ErrorLoadingException("Rebahin mengembalikan HTTP ${response.code}.")
             Jsoup.parse(response.text, response.url)
