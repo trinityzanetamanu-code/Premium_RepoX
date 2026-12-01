@@ -119,11 +119,34 @@ internal class RebahinBrowser(private val context: Context) {
         if (!handles(url)) throw ErrorLoadingException("Alamat pemutar situs Rebahin tidak valid.")
         val activity = activity()
         val browser = newWebView(activity)
-        browser.webViewClient = SiteClient()
-        val player = dialog(activity, browser)
-        player.setOnDismissListener { destroy(browser) }
-        player.show()
-        browser.loadUrl(url)
+        var shown = false
+        try {
+            withTimeoutOrNull(18_000L) { readPage(browser, url, url) }
+                ?: throw ErrorLoadingException("Waktu memuat pemutar Rebahin habis.")
+            if (activity.isFinishing || activity.isDestroyed) return@withContext
+
+            val player = dialog(activity, browser)
+            browser.webViewClient = object : SiteClient() {
+                override fun onReceivedHttpError(
+                    view: WebView,
+                    request: WebResourceRequest,
+                    response: WebResourceResponse
+                ) {
+                    if (request.isForMainFrame && response.accessDenied()) player.dismiss()
+                }
+            }
+            player.setOnDismissListener {
+                browser.stopLoading()
+                destroy(browser)
+            }
+            player.show()
+            shown = true
+        } finally {
+            if (!shown) {
+                browser.stopLoading()
+                destroy(browser)
+            }
+        }
     }
 
     suspend fun read(url: String, referer: String): Page = requests.withLock {
@@ -169,9 +192,7 @@ internal class RebahinBrowser(private val context: Context) {
                     response: WebResourceResponse
                 ) {
                     if (!request.isForMainFrame || !continuation.isActive) return
-                    val challenge = response.responseHeaders.orEmpty()
-                        .any { (name, value) -> name.equals("cf-mitigated", true) && value.equals("challenge", true) }
-                    val error = if (challenge || response.statusCode == 403) RebahinAccessDenied() else
+                    val error = if (response.accessDenied()) RebahinAccessDenied() else
                         ErrorLoadingException("Rebahin mengembalikan HTTP ${response.statusCode}.")
                     view.stopLoading()
                     continuation.resumeWithException(error)
@@ -200,5 +221,10 @@ internal class RebahinBrowser(private val context: Context) {
             }
             val headers = if (handles(referer) && referer != url) mapOf("Referer" to referer) else emptyMap()
             browser.loadUrl(url, headers)
+        }
+
+    private fun WebResourceResponse.accessDenied(): Boolean =
+        statusCode == 403 || responseHeaders.orEmpty().any { (name, value) ->
+            name.equals("cf-mitigated", true) && value.equals("challenge", true)
         }
 }
