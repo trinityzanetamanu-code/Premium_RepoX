@@ -31,6 +31,9 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
         val SEASON_NUMBER = Regex("""\bseason\s+(\d+)\b""", RegexOption.IGNORE_CASE)
         val EPISODE_NUMBER = Regex("""\b(?:episode|eps?)\s*\.?\s*(\d+)\b""", RegexOption.IGNORE_CASE)
         val STYLE_URL = Regex("""url\(\s*['"]?([^'")]+)""", RegexOption.IGNORE_CASE)
+        val TMDB_FILENAME = Regex("""[A-Za-z0-9]{27}\.jpg""")
+        val ABYSS_HOSTS = setOf("abyssplayer.com", "player.abyssplayer.com")
+        val SERVER_ACTION = Regex("""load_(?:movie|episode)_iframe\(\s*(\d+)\s*,\s*(\d+)\s*\)\s*;?""")
         val PLAYER_CONFIG = Regex("""\b(?:var|let|const)\s+config\s*=\s*(?=\{)""")
         val JUICY_CONFIG = Regex("""(?s)_juicycodes\((.*?)\)""")
     }
@@ -72,19 +75,22 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
 
     private suspend fun page(url: String, referer: String = mainUrl): Document {
         if (browser?.canRead(url) == true) {
-            val page = browser.read(url)
+            val page = browser.read(url, referer)
             return Jsoup.parse(page.html, page.url)
         }
         val response = app.get(url, referer = referer, timeout = 15L)
-        return response.okhttpResponse.use {
-            if (response.headers["cf-mitigated"] == "challenge") {
-                val error = if (browser?.handles(url) == true) browser.verificationRequired() else
-                    ErrorLoadingException("Rebahin meminta verifikasi akses (HTTP ${response.code}).")
-                throw error
+        val document = response.okhttpResponse.use {
+            if (response.headers["cf-mitigated"].equals("challenge", ignoreCase = true)) {
+                if (browser?.handles(response.url) == true) return@use null
+                throw ErrorLoadingException("Situs meminta verifikasi akses (HTTP ${response.code}).")
             }
             if (!response.isSuccessful) throw ErrorLoadingException("Rebahin mengembalikan HTTP ${response.code}.")
             Jsoup.parse(response.text, response.url)
         }
+        if (document != null) return document
+
+        val accepted = requireNotNull(browser).read(response.url, referer)
+        return Jsoup.parse(accepted.html, accepted.url)
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -120,9 +126,7 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
             .takeIf { it.isNotBlank() } ?: return null
         val href = siteUrl(anchor.absUrl("href").takeIf { it.isNotBlank() } ?: return null) ?: return null
         val img = selectFirst("img.mli-thumb")
-        val poster = httpUrl(baseUri(), img?.attr("data-original")?.ifBlank {
-            img.attr("data-src").ifBlank { img.attr("src") }
-        })
+        val poster = posterUrl(baseUri(), img?.attr("data-original"), img?.attr("data-src"), img?.attr("src"))
         val quality = selectFirst("span.mli-quality")?.text()?.let(::getQualityFromString)
         val series = href.toHttpUrlOrNull()?.pathSegments?.firstOrNull() == "series" ||
             selectFirst(".mli-eps") != null
@@ -140,6 +144,20 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
         }
     }
 
+    private fun posterUrl(base: String, vararg candidates: String?): String? {
+        val original = candidates.mapNotNull { httpUrl(base, it)?.toHttpUrlOrNull() }
+        original.firstOrNull { it.host == "image.tmdb.org" }?.let { return it.toString() }
+        for (image in original) {
+            val filename = image.pathSegments.lastOrNull() ?: continue
+            if (siteUrl(image.toString()) != null && image.encodedPath.startsWith("/wp-content/uploads/") &&
+                TMDB_FILENAME.matches(filename)
+            ) {
+                return "https://image.tmdb.org/t/p/w342/$filename"
+            }
+        }
+        return original.firstOrNull()?.toString()
+    }
+
     override suspend fun load(url: String): LoadResponse? {
         val document = page(siteUrl(url) ?: return null)
         val detailUrl = siteUrl(document.location()) ?: return null
@@ -154,11 +172,12 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
             "${detailUrl.trimEnd('/')}/$action/"
         }) ?: return null
 
-        val poster = httpUrl(detailUrl, document.selectFirst("meta[property=og:image]")?.attr("content"))
-            ?: httpUrl(detailUrl, document.selectFirst("meta[itemprop=image]")?.attr("content"))
-            ?: httpUrl(detailUrl, STYLE_URL.find(
-                document.selectFirst("div.mvic-thumb")?.attr("style").orEmpty()
-            )?.groupValues?.get(1))
+        val poster = posterUrl(
+            detailUrl,
+            document.selectFirst("meta[itemprop=image]")?.attr("content"),
+            document.selectFirst("meta[property=og:image]")?.attr("content"),
+            STYLE_URL.find(document.selectFirst("div.mvic-thumb")?.attr("style").orEmpty())?.groupValues?.get(1)
+        )
         val plot = document.selectFirst("div.sinopsis-indo, div.desc, div.rt-Text")?.text()?.trim()
         val rating = document.selectFirst("[itemprop=ratingValue], span.irank-voters, span.rating, div.btn-danger.averagerate")
         val parsedScore = rating?.attr("content")?.ifBlank { rating.text() }?.trim()?.replace(',', '.')
@@ -254,23 +273,62 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
         return sb.toString()
     }
 
+    private fun decodePlayer(value: String): String? = try {
+        String(Base64.decode(value, Base64.DEFAULT), Charsets.UTF_8).trim().takeIf {
+            it.startsWith("/") || it.startsWith("https://", true) || it.startsWith("http://", true)
+        }
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
     private fun playerUrl(base: String, value: String): String? {
         val input = value.trim()
         if (input.startsWith("/") || input.startsWith("https://", true) || input.startsWith("http://", true)) {
             return httpUrl(base, input)
         }
-        val decoded = try {
-            String(Base64.decode(input, Base64.DEFAULT), Charsets.UTF_8).trim()
-        } catch (_: IllegalArgumentException) {
-            return null
-        }
-        if (!decoded.startsWith("/") && !decoded.startsWith("https://", true) && !decoded.startsWith("http://", true)) {
-            return null
-        }
+        val decoded = decodePlayer(input) ?: return null
         val target = httpUrl(base, decoded)?.toHttpUrlOrNull() ?: return null
         if (target.encodedPath.trimEnd('/') == "/iembed") return target.toString()
         return base.toHttpUrlOrNull()?.newBuilder()?.encodedPath("/iembed/")?.query(null)
             ?.addQueryParameter("source", input)?.fragment(null)?.build()?.toString()
+    }
+
+    private data class PlayerCandidate(val source: String, val pageUrl: String? = null)
+
+    private fun playerCandidates(watch: Document, parts: List<String>): List<PlayerCandidate> {
+        val episode = parts.size > 1
+        val elements = if (episode) {
+            watch.select("#list-eps a.btn-eps[data-iframe]")
+        } else {
+            watch.select(".server-wrapper [data-iframe], #iframe-embed, #colimedia iframe")
+                .ifEmpty { watch.select("[data-iframe]") }
+        }
+        val controls = elements.mapNotNull { element ->
+            val source = element.attr("data-iframe").ifBlank { element.attr("src").ifBlank { element.attr("data-src") } }
+                .takeIf { it.isNotBlank() }?.trim() ?: return@mapNotNull null
+            val action = SERVER_ACTION.matchEntire(element.attr("onclick").trim())
+            val pageUrl = action?.destructured?.let { (episodeId, server) ->
+                watch.location().toHttpUrlOrNull()?.newBuilder()
+                    ?.setQueryParameter("ep", episodeId)?.setQueryParameter("sv", server)?.build()?.toString()
+            }
+            PlayerCandidate(source, pageUrl)
+        }
+        if (!episode) return controls
+
+        val bySource = controls.associateBy { it.source }
+        return parts.drop(1).map { source -> bySource[source.trim()] ?: PlayerCandidate(source) }
+    }
+
+    internal suspend fun sitePlayer(data: String): String? {
+        val parts = data.split("##")
+        val watchUrl = siteUrl(parts.first()) ?: return null
+        val watch = page(watchUrl)
+        val servers = playerCandidates(watch, parts).filter { it.pageUrl != null }
+        val preferred = servers.firstOrNull { candidate ->
+            val source = decodePlayer(candidate.source) ?: candidate.source
+            httpUrl(watch.location(), source)?.toHttpUrlOrNull()?.host in ABYSS_HOSTS
+        }
+        return preferred?.pageUrl ?: (if (parts.size > 1) servers.firstOrNull()?.pageUrl else null) ?: watch.location()
     }
 
     private fun mediaType(url: String, declared: String? = null): ExtractorLinkType? {
@@ -309,13 +367,7 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
         val parts = data.split("##")
         val watchUrl = siteUrl(parts.first()) ?: return false
         val watch = page(watchUrl)
-        val candidates = if (parts.size > 1) {
-            parts.drop(1)
-        } else {
-            val servers = watch.select(".server-wrapper [data-iframe], #iframe-embed, #colimedia iframe")
-                .ifEmpty { watch.select("[data-iframe]") }
-            servers.map { it.attr("data-iframe").ifBlank { it.attr("src").ifBlank { it.attr("data-src") } } }
-        }
+        val candidates = playerCandidates(watch, parts)
         val seenLinks = mutableSetOf<String>()
         val seenSubtitles = mutableSetOf<String>()
         val seenPlayers = mutableSetOf<Pair<String, String>>()
@@ -338,8 +390,8 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
 
         suspend fun readMedia(document: Document) {
             val player = document.location()
-            document.select("video[src], video source[src]").forEach { source ->
-                val url = httpUrl(player, source.attr("src")) ?: return@forEach
+            document.select("video[src], video[data-src], video source[src], video source[data-src]").forEach { source ->
+                val url = httpUrl(player, source.attr("src").ifBlank { source.attr("data-src") }) ?: return@forEach
                 emitMedia(url, player, source.attr("type"), source.attr("label"))
             }
             document.select("video track[src]").forEach { track ->
@@ -371,23 +423,34 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
                 }
             }
             val host = url.toHttpUrlOrNull()?.host
-            val abyss = if (host == "player.abyssplayer.com") extractorApis.lastOrNull {
-                it.mainUrl.toHttpUrlOrNull()?.host in setOf("abyssplayer.com", "player.abyssplayer.com")
+            val abyss = if (host in ABYSS_HOSTS) extractorApis.lastOrNull {
+                it.mainUrl.toHttpUrlOrNull()?.host in ABYSS_HOSTS
             } else null
-            if (abyss != null) abyss.getUrl(url, referer, ::emitSubtitle, markLink)
-            if (!emitted) loadExtractor(url, referer, ::emitSubtitle, markLink)
+            if (abyss != null) {
+                try {
+                    abyss.getUrl(url, referer, ::emitSubtitle, markLink)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    logError(e)
+                }
+            } else {
+                loadExtractor(url, referer, ::emitSubtitle, markLink)
+            }
             if (!emitted) readMedia(page(url, referer))
         }
 
         if (parts.size == 1) readMedia(watch)
         for (candidate in candidates) {
-            val url = playerUrl(watch.location(), candidate) ?: continue
+            val url = playerUrl(watch.location(), candidate.source) ?: continue
             val address = url.toHttpUrlOrNull() ?: continue
             try {
                 if (address.encodedPath.trimEnd('/') == "/iembed" && siteUrl(url) != null) {
                     val source = address.queryParameter("source") ?: continue
                     if (!seenPlayers.add(address.host to source)) continue
-                    val wrapper = page(url, watch.location())
+                    val wrapper = page(url, candidate.pageUrl ?: watch.location())
+                    val loadedPath = wrapper.location().toHttpUrlOrNull()?.encodedPath?.trimEnd('/')
+                    if (siteUrl(wrapper.location()) != null && loadedPath != "/iembed") continue
                     readMedia(wrapper)
                     for (iframe in wrapper.select("iframe[src], iframe[data-src]")) {
                         val resolved = httpUrl(wrapper.location(), iframe.attr("src").ifBlank { iframe.attr("data-src") })
