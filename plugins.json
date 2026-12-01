@@ -547,13 +547,13 @@
     {
         "url": "https://raw.githubusercontent.com/trinityzanetamanu-code/Premium_RepoX/builds/Rebahin.cs3",
         "status": 1,
-        "version": 7,
+        "version": 8,
         "name": "Rebahin",
         "internalName": "Rebahin",
         "authors": [
             "aldry84"
         ],
-        "fileSize": 24007,
+        "fileSize": 37396,
         "repositoryUrl": "https://github.com/trinityzanetamanu-code/Premium_RepoX",
         "language": "id",
         "tvTypes": [
@@ -561,9 +561,9 @@
             "TvSeries",
             "Movie"
         ],
-        "iconUrl": "https://rebahinxxi3.autos/wp-content/uploads/2024/03/cropped-rebahinicon-192x192.jpg",
+        "iconUrl": "https://rebahinxxi3.mom/wp-content/themes/indoxxi/images/xxi-movie.ico/android-icon-192x192.png",
         "apiVersion": 1,
-        "fileHash": "sha256-b7db27e96b9c26bad30a043f7e7b3e3ee772ebe545c40d5bbe68394c9545902e"
+        "fileHash": "sha256-04dee124865b5b73d3d8cdd924903acca7786529871794fee6628ad550819fee"
     },
     {
         "url": "https://raw.githubusercontent.com/trinityzanetamanu-code/Premium_RepoX/builds/ReelShort.cs3",
