@@ -1,5 +1,5 @@
 // use an integer for version numbers
-version = 7
+version = 8
 
 
 cloudstream {
@@ -24,6 +24,6 @@ cloudstream {
     )
 
 
-    iconUrl = "https://rebahinxxi3.autos/wp-content/uploads/2024/03/cropped-rebahinicon-192x192.jpg"
+    iconUrl = "https://rebahinxxi3.mom/wp-content/themes/indoxxi/images/xxi-movie.ico/android-icon-192x192.png"
 
 }
