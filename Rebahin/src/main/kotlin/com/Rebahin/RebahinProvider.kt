@@ -1,18 +1,31 @@
 package com.Rebahin
 
+import android.content.SharedPreferences
 import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.fasterxml.jackson.databind.JsonNode
 import com.lagradost.cloudstream3.mvvm.logError
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 
-class RebahinProvider internal constructor(private val browser: RebahinBrowser?) : MainAPI() {
-    constructor() : this(null)
+class RebahinProvider internal constructor(
+    private val browser: RebahinBrowser?,
+    private val homeCache: SharedPreferences?
+) : MainAPI() {
+    constructor() : this(null, null)
 
     override var mainUrl = REBAHIN_HOME_URL
     override var name = "Rebahin"
@@ -21,11 +34,16 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
     override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
-    override var sequentialMainPage = true
-    override var sequentialMainPageDelay: Long = 800L
     override var sequentialMainPageScrollDelay: Long = 200L
 
+    private val catalogRequests = Mutex()
+    private var lastCatalogRequest: Long? = null
+    private var lastCatalogDenial: Long? = null
+
     private companion object {
+        const val HOME_CACHE_FRESH_MS = 5 * 60 * 1000L
+        const val CATALOG_REQUEST_INTERVAL_MS = 800L
+        const val CATALOG_DENIAL_COOLDOWN_MS = 5_000L
         val LEGACY_HOSTS = setOf("rebahinxxi3.autos", "rebahinxxi3.boats")
         val PAGE_SUFFIX = Regex("""/page/(\d+)/?$""")
         val SEASON_NUMBER = Regex("""\bseason\s+(\d+)\b""", RegexOption.IGNORE_CASE)
@@ -79,18 +97,20 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
             return Jsoup.parse(page.html, page.url)
         }
         val response = app.get(url, referer = referer, timeout = 15L)
-        val document = response.okhttpResponse.use {
-            if (response.headers["cf-mitigated"].equals("challenge", ignoreCase = true)) {
-                if (browser?.handles(response.url) == true) return@use null
-                throw ErrorLoadingException("Situs meminta verifikasi akses (HTTP ${response.code}).")
-            }
+        return response.okhttpResponse.use {
+            if (response.code == 403 || response.headers["cf-mitigated"].equals("challenge", ignoreCase = true))
+                throw RebahinAccessDenied()
             if (!response.isSuccessful) throw ErrorLoadingException("Rebahin mengembalikan HTTP ${response.code}.")
             Jsoup.parse(response.text, response.url)
         }
-        if (document != null) return document
+    }
 
-        val accepted = requireNotNull(browser).read(response.url, referer)
-        return Jsoup.parse(accepted.html, accepted.url)
+    private data class CatalogPage(
+        val results: List<SearchResponse>,
+        val hasNext: Boolean,
+        val savedAt: Long = System.currentTimeMillis()
+    ) {
+        fun response(request: MainPageRequest) = newHomePageResponse(request, results, hasNext)
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -99,15 +119,110 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
         val url = if (page == 1) category else category.newBuilder()
             .encodedPath("${category.encodedPath.trimEnd('/')}/page/$page/")
             .build()
-        val document = page(url.toString())
+        val key = url.toString()
+        if (page > 1) return catalogPage(page(key), page).response(request)
+
+        val saved = readCatalog(key)
+        if (saved != null && System.currentTimeMillis() - saved.savedAt in 0 until HOME_CACHE_FRESH_MS) {
+            return saved.response(request)
+        }
+
+        val live = catalogAttempt {
+            withTimeoutOrNull(if (saved == null) 15_000L else 4_000L) {
+                catalogPage(requestCatalog(key), page)
+            }
+        }
+        if (live != null && live.results.isNotEmpty()) {
+            saveCatalog(key, live)
+            return live.response(request)
+        }
+        if (saved != null) return saved.copy(hasNext = false).response(request)
+
+        // Reuse a v10 browser cache when it still has a previously loaded catalog page.
+        if (browser?.handles(key) == true) {
+            val cached = withTimeoutOrNull(2_500L) {
+                catalogAttempt {
+                    val old = browser.readCachedCatalog(key, mainUrl)
+                    catalogPage(Jsoup.parse(old.html, old.url), page)
+                }
+            }
+            if (cached != null && cached.results.isNotEmpty()) {
+                val offline = cached.copy(hasNext = false, savedAt = 0L)
+                saveCatalog(key, offline)
+                return offline.response(request)
+            }
+        }
+        return newHomePageResponse(request, emptyList(), hasNext = false)
+    }
+
+    private suspend fun requestCatalog(url: String): Document = catalogRequests.withLock {
+        val now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+        lastCatalogDenial?.let { if (now - it < CATALOG_DENIAL_COOLDOWN_MS) throw RebahinAccessDenied() }
+        lastCatalogRequest?.let { delay((CATALOG_REQUEST_INTERVAL_MS - (now - it)).coerceAtLeast(0L)) }
+        lastCatalogRequest = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+        try {
+            page(url)
+        } catch (error: RebahinAccessDenied) {
+            lastCatalogDenial = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+            throw error
+        }
+    }
+
+    private suspend fun catalogAttempt(block: suspend () -> CatalogPage?): CatalogPage? = try {
+        block()
+    } catch (_: IOException) {
+        null
+    } catch (_: ErrorLoadingException) {
+        null
+    }
+
+    private fun catalogPage(document: Document, page: Int): CatalogPage {
+        val host = document.location().toHttpUrlOrNull()?.host
         val results = document.searchResults()
         val hasNext = results.isNotEmpty() && document.select(".pagination a[href], .wp-pagenavi a[href], a[rel=next][href]")
             .any { anchor ->
                 val next = anchor.absUrl("href").toHttpUrlOrNull() ?: return@any false
                 val nextPage = PAGE_SUFFIX.find(next.encodedPath)?.groupValues?.get(1)?.toIntOrNull()
-                next.host == url.host && nextPage != null && nextPage > page
+                next.host == host && nextPage != null && nextPage > page
             }
-        return newHomePageResponse(request, results, hasNext)
+        return CatalogPage(results, hasNext)
+    }
+
+    private fun readCatalog(url: String): CatalogPage? {
+        val encoded = homeCache?.getString(url, null) ?: return null
+        return try {
+            val page = JSONObject(encoded)
+            val items = page.getJSONArray("items")
+            val results = (0 until items.length()).mapNotNull { index ->
+                val item = items.getJSONObject(index)
+                val href = siteUrl(item.getString("url")) ?: return@mapNotNull null
+                val quality = SearchQuality.entries.firstOrNull { it.name == item.optString("quality") }
+                catalogCard(
+                    item.getString("name"), href, item.optBoolean("series"),
+                    item.optString("poster").takeIf { it.isNotBlank() }, quality
+                )
+            }
+            results.takeIf { it.isNotEmpty() }?.let {
+                CatalogPage(it, page.getBoolean("hasNext"), page.getLong("savedAt"))
+            }
+        } catch (_: JSONException) {
+            null
+        }
+    }
+
+    private fun saveCatalog(url: String, page: CatalogPage) {
+        val items = JSONArray()
+        for (result in page.results) {
+            items.put(JSONObject()
+                .put("name", result.name)
+                .put("url", result.url)
+                .put("series", result.type == TvType.TvSeries)
+                .put("poster", result.posterUrl)
+                .put("quality", result.quality?.name))
+        }
+        val encoded = JSONObject().put("items", items)
+            .put("hasNext", page.hasNext).put("savedAt", page.savedAt)
+        homeCache?.edit()?.putString(url, encoded.toString())?.apply()
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -131,7 +246,13 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
         val series = href.toHttpUrlOrNull()?.pathSegments?.firstOrNull() == "series" ||
             selectFirst(".mli-eps") != null
 
-        return if (series) {
+        return catalogCard(title, href, series, poster, quality)
+    }
+
+    private fun catalogCard(
+        title: String, href: String, series: Boolean, poster: String?, quality: SearchQuality?
+    ): SearchResponse =
+        if (series) {
             newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
                 posterUrl = poster
                 this.quality = quality
@@ -142,7 +263,6 @@ class RebahinProvider internal constructor(private val browser: RebahinBrowser?)
                 this.quality = quality
             }
         }
-    }
 
     private fun posterUrl(base: String, vararg candidates: String?): String? {
         val original = candidates.mapNotNull { httpUrl(base, it)?.toHttpUrlOrNull() }

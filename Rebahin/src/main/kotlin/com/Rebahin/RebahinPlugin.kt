@@ -4,10 +4,10 @@ import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.view.ViewGroup
-import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.lagradost.cloudstream3.CommonActivity
@@ -32,11 +32,14 @@ import kotlin.coroutines.resumeWithException
 
 internal const val REBAHIN_HOME_URL = "https://rebahinxxi3.mom"
 
+internal class RebahinAccessDenied : java.io.IOException("Rebahin sedang membatasi akses dari jaringan ini.")
+
 @CloudstreamPlugin
 class RebahinPlugin : Plugin() {
     override fun load(context: Context) {
         val browser = RebahinBrowser(context.applicationContext)
-        val provider = RebahinProvider(browser)
+        val catalog = context.getSharedPreferences("rebahin_home_catalog", Context.MODE_PRIVATE)
+        val provider = RebahinProvider(browser, catalog)
         registerMainAPI(provider)
         registerVideoClickAction(object : VideoClickAction() {
             override val name = txt("Putar di pemutar situs Rebahin")
@@ -62,7 +65,6 @@ class RebahinPlugin : Plugin() {
 internal class RebahinBrowser(private val context: Context) {
     data class Page(val url: String, val html: String)
 
-    private class VerificationNeeded : Exception()
     private val preferences = context.getSharedPreferences("rebahin_web_session", Context.MODE_PRIVATE)
     private val requests = Mutex()
 
@@ -125,38 +127,34 @@ internal class RebahinBrowser(private val context: Context) {
     }
 
     suspend fun read(url: String, referer: String): Page = requests.withLock {
+        if (!canRead(url)) throw RebahinAccessDenied()
+        browse(url, referer, cacheOnly = false)
+    }
+
+    suspend fun readCachedCatalog(url: String, referer: String): Page = requests.withLock {
         require(handles(url))
-        if (canRead(url)) {
+        browse(url, referer, cacheOnly = true)
+    }
+
+    private suspend fun browse(url: String, referer: String, cacheOnly: Boolean): Page =
+        withContext(Dispatchers.Main.immediate) {
+            val browser = newWebView(context)
             try {
-                return@withLock browse(url, referer, visible = false)
-            } catch (_: VerificationNeeded) {
-                preferences.edit().remove(SESSION_CONFIRMED).apply()
+                if (cacheOnly) {
+                    browser.settings.cacheMode = WebSettings.LOAD_CACHE_ONLY
+                    browser.settings.blockNetworkLoads = true
+                }
+                withTimeoutOrNull(if (cacheOnly) 1_500L else 18_000L) { readPage(browser, url, referer) }
+                    ?: throw ErrorLoadingException("Waktu memuat halaman Rebahin habis.")
+            } finally {
+                browser.stopLoading()
+                destroy(browser)
             }
         }
 
-        // Let the site handle verification in its own visible browser page.
-        val page = browse(url, referer, visible = true)
-        CookieManager.getInstance().flush()
-        preferences.edit().putBoolean(SESSION_CONFIRMED, true).apply()
-        page
-    }
-
-    private suspend fun browse(url: String, referer: String, visible: Boolean): Page = withContext(Dispatchers.Main.immediate) {
-        val owner = if (visible) activity() else null
-        val browser = newWebView(owner ?: context)
-        val window = owner?.let { dialog(it, browser) }
-        try {
-            withTimeoutOrNull(if (visible) 55_000L else 18_000L) { readPage(browser, url, referer, window) }
-                ?: throw ErrorLoadingException("Waktu memuat halaman Rebahin habis.")
-        } finally {
-            window?.dismiss()
-            destroy(browser)
-        }
-    }
-
-    private suspend fun readPage(browser: WebView, url: String, referer: String, window: Dialog?): Page =
+    private suspend fun readPage(browser: WebView, url: String, referer: String): Page =
         suspendCancellableCoroutine { continuation ->
-            val wrapperOnly = window == null && url.toHttpUrlOrNull()?.encodedPath?.trimEnd('/') == "/iembed"
+            val wrapperOnly = url.toHttpUrlOrNull()?.encodedPath?.trimEnd('/') == "/iembed"
             browser.webViewClient = object : SiteClient() {
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                     if (wrapperOnly && !request.isForMainFrame && !handles(request.url.toString())) {
@@ -173,8 +171,7 @@ internal class RebahinBrowser(private val context: Context) {
                     if (!request.isForMainFrame || !continuation.isActive) return
                     val challenge = response.responseHeaders.orEmpty()
                         .any { (name, value) -> name.equals("cf-mitigated", true) && value.equals("challenge", true) }
-                    if (challenge && window != null) return
-                    val error = if (challenge) VerificationNeeded() else
+                    val error = if (challenge || response.statusCode == 403) RebahinAccessDenied() else
                         ErrorLoadingException("Rebahin mengembalikan HTTP ${response.statusCode}.")
                     view.stopLoading()
                     continuation.resumeWithException(error)
@@ -195,18 +192,12 @@ internal class RebahinBrowser(private val context: Context) {
                         }
                         if (!html.isNullOrBlank()) {
                             continuation.resume(Page(pageUrl, html))
-                        } else if (window == null) {
-                            continuation.resumeWithException(VerificationNeeded())
+                        } else {
+                            continuation.resumeWithException(RebahinAccessDenied())
                         }
                     }
                 }
             }
-            window?.setOnCancelListener {
-                if (continuation.isActive) {
-                    continuation.resumeWithException(ErrorLoadingException("Halaman Rebahin ditutup."))
-                }
-            }
-            window?.show()
             val headers = if (handles(referer) && referer != url) mapOf("Referer" to referer) else emptyMap()
             browser.loadUrl(url, headers)
         }
