@@ -339,7 +339,7 @@
     {
         "url": "https://raw.githubusercontent.com/trinityzanetamanu-code/Premium_RepoX/builds/KlikXXI.cs3",
         "status": 1,
-        "version": 7,
+        "version": 8,
         "name": "KlikXXI",
         "internalName": "KlikXXI",
         "authors": [
@@ -356,7 +356,7 @@
         ],
         "iconUrl": "https://klikxxi.me/wp-content/uploads/2024/02/cropped-site-icon-60x60.png",
         "apiVersion": 1,
-        "fileHash": "sha256-9e5fd539a50231d79117ce9071c3924bbd867b91bffe407f6aa25d92470a91d1"
+        "fileHash": "sha256-203e11a78eb5072abacfeb82a0f431d7aa0a3c259eb22bb701518f6081ff2b3a"
     },
     {
         "url": "https://raw.githubusercontent.com/trinityzanetamanu-code/Premium_RepoX/builds/LayarKacaProvider.cs3",
