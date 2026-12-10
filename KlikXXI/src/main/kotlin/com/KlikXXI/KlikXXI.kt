@@ -127,7 +127,7 @@ class KlikXXI : MainAPI() {
         }
         Log.d(TAG, "✅ data-id: $ajaxId")
 
-        val servers = doc
+        val serverTabs = doc
             .select("ul.muvipro-player-tabs li a, .gmr-player-nav li a")
             .mapNotNull { a ->
                 listOf(
@@ -141,9 +141,9 @@ class KlikXXI : MainAPI() {
                 }
             }.distinct()
 
-        Log.d(TAG, "✅ ${servers.size} server tab ditemukan: $servers")
+        Log.d(TAG, "✅ ${serverTabs.size} server tab ditemukan: $serverTabs")
 
-        if (servers.isEmpty()) {
+        if (serverTabs.isEmpty()) {
             Log.e(TAG, "❌ Tidak ada server tab.")
             return false
         }
@@ -162,22 +162,22 @@ class KlikXXI : MainAPI() {
             callback(it)
         }
 
-        servers.forEach { serverNum ->
-            Log.d(TAG, "→ Tab p$serverNum")
+        serverTabs.forEach { tab ->
+            Log.d(TAG, "→ Tab $tab")
 
             val ajaxResponse = try {
                 app.post(
                     url     = ajaxUrl,
                     data    = mapOf(
                         "action"  to "muvipro_player_content",
-                        "tab"     to "p$serverNum",
+                        "tab"     to tab,
                         "post_id" to ajaxId
                     ),
                     referer = pageUrl,
                     headers = mapOf("X-Requested-With" to "XMLHttpRequest")
                 )
             } catch (e: Exception) {
-                Log.e(TAG, "❌ AJAX gagal p$serverNum: ${e.message}")
+                Log.e(TAG, "❌ AJAX gagal $tab: ${e.message}")
                 return@forEach
             }
 
@@ -185,7 +185,7 @@ class KlikXXI : MainAPI() {
                 ?: Regex("""(?is)<iframe[^>]+\bsrc\s*=\s*["']([^"']+)["']""")
                     .find(ajaxResponse.text)?.groupValues?.get(1)
             if (rawSrc == null) {
-                Log.w(TAG, "⚠️  Tidak ada iframe src di p$serverNum")
+                Log.w(TAG, "⚠️  Tidak ada iframe src di $tab")
                 return@forEach
             }
 
@@ -193,7 +193,7 @@ class KlikXXI : MainAPI() {
                 rawSrc,
                 ajaxResponse.url.takeIf { it.isNotBlank() } ?: ajaxUrl
             ) ?: run {
-                Log.w(TAG, "⚠️  URL iframe tidak valid di p$serverNum")
+                Log.w(TAG, "⚠️  URL iframe tidak valid di $tab")
                 return@forEach
             }
             Log.d(TAG, "   iframe: $iframeUrl")
