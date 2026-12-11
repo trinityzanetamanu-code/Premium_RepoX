@@ -18,7 +18,7 @@ import android.util.Base64
 
 class FreeReels : MainAPI() {
     override var mainUrl = "https://m.mydramawave.com"
-    private val nativeApiUrl = "https://apiv2.free-reels.com/frv2-api"
+    private val h5ApiUrl = "https://api.mydramawave.com/h5-api"
     
     override var name = "FreeReels"
     override var lang = "id"
@@ -32,7 +32,6 @@ class FreeReels : MainAPI() {
     private val sessionId = java.util.UUID.randomUUID().toString()
     
     private val authSalt = "8IAcbWyCsVhYv82S2eofRqK1DF3nNDAv&"
-    private val nativeLoginSalt = "8IAcbWyCsVhYv82S2eofRqK1DF3nNDAv"
     private val cryptoKey = "2r36789f45q01ae5" 
     
     private var sessionToken: String? = null
@@ -81,19 +80,21 @@ class FreeReels : MainAPI() {
         return md.digest(input.toByteArray()).joinToString("") { "%02x".format(it) }
     }
 
-    private fun getNativeHeaders(isVip: Boolean = false): MutableMap<String, String> {
+    private fun getNativeHeaders(isVip: Boolean = false, language: String = "id"): MutableMap<String, String> {
         val ts = System.currentTimeMillis()
         val signature = md5(authSalt + (sessionSecret ?: ""))
+        val english = language.equals("en", ignoreCase = true)
+        val locale = if (english) "en-US" else "id-ID"
         
         val headers = mutableMapOf(
             "Accept" to "application/json",
             "Content-Type" to "application/json",
             "OpCountryCode" to "ID",
             "X-AppEngine-Country" to "ID",
-            "app-language" to "id",
+            "app-language" to language,
             "prefer_country" to "ID",
-            "locale" to "id-ID",
-            "language" to "id-ID",
+            "locale" to locale,
+            "language" to language,
             "country" to "ID",
             "X-Timezone" to "Asia/Jakarta",
             "timezone" to "7",
@@ -104,18 +105,22 @@ class FreeReels : MainAPI() {
             "is-mainland" to "false",
             "device-memory" to "8.00",
             "device-country" to "ID",
-            "device-language" to "id-ID",
+            "device-language" to locale,
             "x-device-model" to "23090RA98G",
             "x-device-manufacturer" to "Xiaomi",
             "x-device-brand" to "Redmi",
             "x-device-product" to "sky",
             "x-device-fingerprint" to "Redmi/sky_global/sky:14/UKQ1.231003.002/V816.0.11.0.UMWMIXM:user/release-keys",
             "session-id" to sessionId,
-            "app-name" to "com.freereels.app",
-            "app-version" to "2.2.91",
+            "app-name" to "com.dramawave.h5",
+            "app-version" to "1.2.20",
             "device-id" to deviceId,
+            "device-hash" to deviceId,
+            "device-os" to "android",
             "device-version" to "34",
-            "device" to "android",
+            "device" to "h5",
+            "Skip-Encrypt" to "1",
+            "User-Agent" to "okhttp/4.12.0",
             "Authorization" to "oauth_signature=$signature,oauth_token=${sessionToken ?: "undefined"},ts=$ts"
         )
         
@@ -127,10 +132,9 @@ class FreeReels : MainAPI() {
         if (sessionToken != null) return
         sessionLock.withLock {
             if (sessionToken != null) return@withLock 
-            val loginSig = md5(nativeLoginSalt + deviceId)
-            val reqBody = mapOf("device_id" to deviceId, "device_name" to "Redmi 23090RA98G", "device_sign" to loginSig).toJson().toRequestBody("application/json".toMediaTypeOrNull())
-            val res = app.post("$nativeApiUrl/anonymous/login", headers = getNativeHeaders(), requestBody = reqBody).text
-            val authData = tryParseJson<NativeAuthResponse>(res)
+            val reqBody = mapOf("device_id" to deviceId).toJson().toRequestBody("application/json".toMediaTypeOrNull())
+            val res = app.post("$h5ApiUrl/anonymous/login", headers = getNativeHeaders(), requestBody = reqBody).text
+            val authData = tryParseJson<NativeAuthResponse>(decryptIfNeeded(res))
             sessionToken = authData?.data?.authKey ?: authData?.data?.token
             sessionSecret = authData?.data?.authSecret ?: ""
         }
@@ -153,7 +157,7 @@ class FreeReels : MainAPI() {
     }
 
     private suspend fun getCategoryPage(category: NativeCategory, page: Int): Pair<List<UniversalItem>, Boolean> {
-        val url = "$nativeApiUrl/homepage/v2/tab/index?tab_key=${category.tabKey}&position_index=${category.posIndex}&rec_trigger=0"
+        val url = "$h5ApiUrl/homepage/v2/tab/index?tab_key=${category.tabKey}&position_index=${category.posIndex}&rec_trigger=0"
         val res = app.get(url, headers = getNativeHeaders(isVip = false)).text 
         val moduleIndex = tryParseJson<UniversalFeedResponse>(res)?.data ?: return emptyList<UniversalItem>() to false
 
@@ -178,7 +182,7 @@ class FreeReels : MainAPI() {
         for (i in 1 until page) {
             if (currentNext.isNullOrBlank()) break
             val reqBody = mapOf("module_key" to recommendKey, "next" to currentNext).toJson().toRequestBody("application/json".toMediaTypeOrNull())
-            val feedRes = app.post("$nativeApiUrl/homepage/v2/tab/feed", headers = getNativeHeaders(isVip = false), requestBody = reqBody).text
+            val feedRes = app.post("$h5ApiUrl/homepage/v2/tab/feed", headers = getNativeHeaders(isVip = false), requestBody = reqBody).text
             currentData = tryParseJson<UniversalFeedResponse>(feedRes)?.data
             currentNext = currentData?.pageInfo?.next
         }
@@ -223,19 +227,33 @@ class FreeReels : MainAPI() {
     override suspend fun search(query: String, page: Int): SearchResponseList? {
         ensureSession()
         val nextToken = if (page == 1) "" else "offset=${(page - 1) * 20}&page_size=20"
-        val reqBody = mapOf("keyword" to query, "next" to nextToken).toJson().toRequestBody("application/json".toMediaTypeOrNull())
-        val res = app.post("$nativeApiUrl/search/drama", headers = getNativeHeaders(isVip = false), requestBody = reqBody).text
-        
         val searchItems = mutableListOf<UniversalItem>()
         var hasMore = false
-        
-        try {
-            val dataObj = tryParseJson<UniversalFeedResponse>(res)?.data
-            if (dataObj != null) {
-                hasMore = dataObj.pageInfo?.hasMore ?: false
-                extractMovies(dataObj, searchItems)
-            }
-        } catch (e: Exception) {}
+
+        // Pencarian h5 hanya mengembalikan hasil untuk bahasa Inggris.
+        // Coba Inggris dulu, lalu fallback ke Indonesia untuk judul lokal.
+        for (language in listOf("en", "id")) {
+            val reqBody = mapOf(
+                "scence" to "series_tag",
+                "keyword" to query,
+                "next" to nextToken,
+                "timestamp" to System.currentTimeMillis().toString()
+            ).toJson().toRequestBody("application/json".toMediaTypeOrNull())
+            val res = app.post(
+                "$h5ApiUrl/search/drama",
+                headers = getNativeHeaders(isVip = false, language = language),
+                requestBody = reqBody
+            ).text
+
+            try {
+                val dataObj = tryParseJson<UniversalFeedResponse>(decryptIfNeeded(res))?.data
+                if (dataObj != null) {
+                    hasMore = dataObj.pageInfo?.hasMore ?: false
+                    extractMovies(dataObj, searchItems)
+                }
+            } catch (e: Exception) {}
+            if (searchItems.isNotEmpty()) break
+        }
         
         val list = searchItems.mapNotNull { item ->
             val title = item.name ?: item.title ?: return@mapNotNull null
@@ -253,26 +271,38 @@ class FreeReels : MainAPI() {
         return search(query, 1)?.items ?: emptyList()
     }
 
+    private suspend fun resolveSeriesId(input: String): String {
+        val trimmed = input.trim()
+        Regex("/share/episode/([A-Za-z0-9]+)").find(trimmed)?.let { return it.groupValues[1] }
+        if (!trimmed.contains("/l/")) return trimmed.substringAfterLast("/").substringBefore("?")
+
+        return try {
+            val response = app.get(
+                trimmed,
+                headers = mapOf("User-Agent" to "Mozilla/5.0 (Linux; Android 14; 23090RA98G) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
+            )
+            val finalUrl = response.url
+            Regex("/share/episode/([A-Za-z0-9]+)").find(finalUrl)?.groupValues?.get(1)
+                ?: Regex("/share/episode/([A-Za-z0-9]+)").find(response.text)?.groupValues?.get(1)
+                ?: trimmed.substringAfterLast("/").substringBefore("?")
+        } catch (e: Exception) {
+            trimmed.substringAfterLast("/").substringBefore("?")
+        }
+    }
+
     override suspend fun load(url: String): LoadResponse {
         ensureSession()
-        val seriesId = url.split("/").last().substringBefore("?")
-        
+        val seriesId = resolveSeriesId(url)
+
         var info: DramaInfo? = null
-        
+
         try {
-            val resRaw = app.get("$nativeApiUrl/drama/info_v2?series_id=$seriesId", headers = getNativeHeaders(isVip = true)).text
-            info = tryParseJson<NativeDetailResponse>(resRaw)?.data?.info
+            val resRaw = app.get(
+                "$h5ApiUrl/drama/info?series_id=$seriesId",
+                headers = getNativeHeaders(isVip = true)
+            ).text
+            info = tryParseJson<NativeDetailResponse>(decryptIfNeeded(resRaw))?.data?.info
         } catch(e: Exception){}
-        
-        if (info == null || info.episodeList.isNullOrEmpty()) {
-            try {
-                val fallbackUrl = "https://api.mydramawave.com/h5-api/drama/info?series_id=$seriesId"
-                val fallbackResRaw = app.get(fallbackUrl, headers = getNativeHeaders(isVip = true)).text
-                val fallbackRes = decryptIfNeeded(fallbackResRaw)
-                val fallbackInfo = tryParseJson<NativeDetailResponse>(fallbackRes)?.data?.info
-                if (fallbackInfo != null && !fallbackInfo.episodeList.isNullOrEmpty()) info = fallbackInfo
-            } catch(e: Exception){}
-        }
 
         var nativeItem: UniversalItem? = null
         if (info == null || info.episodeList.isNullOrEmpty()) {
@@ -287,8 +317,10 @@ class FreeReels : MainAPI() {
         
         if (info != null && !info.episodeList.isNullOrEmpty()) {
             info.episodeList.forEach { ep ->
+                val episodeName = ep.name?.takeIf { it.isNotBlank() && !it.equals(mainTitle, ignoreCase = true) }
+                    ?: "Episode ${ep.index ?: (episodeList.size + 1)}"
                 episodeList.add(newEpisode(ep.toJson()) {
-                    this.name = ep.name ?: "Episode ${ep.index}"
+                    this.name = episodeName
                     this.episode = ep.index
                     this.posterUrl = fixUrlNull(ep.cover) ?: mainCover 
                 })
@@ -319,8 +351,10 @@ class FreeReels : MainAPI() {
     override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
         val ep = tryParseJson<NativeEpisode>(data) ?: return false
         val videoUrl = ep.externalAudioH264 ?: ep.externalAudioH265 ?: ep.m3u8Url ?: ep.videoUrl
+        var found = false
         
         if (!videoUrl.isNullOrBlank()) {
+            found = true
             val isM3u8 = videoUrl.contains(".m3u8")
             callback.invoke(newExtractorLink(source = name, name = name, url = videoUrl, type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO) {
                 this.headers = mapOf("Origin" to "https://m.mydramawave.com", "Referer" to "https://m.mydramawave.com/")
@@ -331,7 +365,7 @@ class FreeReels : MainAPI() {
             val subUrl = sub.vtt ?: sub.subtitle
             if (!subUrl.isNullOrBlank()) subtitleCallback.invoke(newSubtitleFile(sub.language ?: "id", fixUrl(subUrl)))
         }
-        return true
+        return found
     }
 }
 
