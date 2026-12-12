@@ -205,6 +205,56 @@ class FreeReels : MainAPI() {
         return !ep.externalAudioH264.isNullOrBlank() || !ep.externalAudioH265.isNullOrBlank() || !ep.m3u8Url.isNullOrBlank() || !ep.videoUrl.isNullOrBlank()
     }
 
+    private fun cleanMediaUrl(raw: String?): String? {
+        val url = raw?.trim()
+            ?.replace("\\/", "/")
+            ?.replace("&amp;", "&")
+            ?: return null
+        if (url.isBlank()) return null
+        if (url.startsWith("//")) return "https:$url"
+        return if (url.startsWith("http", ignoreCase = true)) url else fixUrlNull(url)
+    }
+
+    private fun pickVideoUrl(ep: NativeEpisode): String? {
+        // Urutan prioritas: H264 (paling kompatibel) -> m3u8 -> video_url -> H265.
+        // Penting: gunakan cleanMediaUrl, bukan elvis, karena field kosong ("")
+        // tidak boleh menghentikan pencarian ke field berikutnya.
+        val candidates = listOf(
+            ep.externalAudioH264,
+            ep.m3u8Url,
+            ep.videoUrl,
+            ep.externalAudioH265
+        )
+        return candidates.asSequence().mapNotNull { cleanMediaUrl(it) }.firstOrNull()
+    }
+
+    private fun isLockedEpisode(ep: NativeEpisode): Boolean {
+        if (hasPlayableSource(ep)) return false
+        return ep.videoType.equals("charge", ignoreCase = true) || ep.unlock == false
+    }
+
+    private suspend fun fetchEpisodeFromApi(
+        seriesKey: String,
+        episodeId: String?,
+        index: Int?
+    ): NativeEpisode? {
+        return try {
+            ensureSession()
+            val resRaw = app.get(
+                "$h5ApiUrl/drama/info?series_id=$seriesKey",
+                headers = getNativeHeaders(isVip = true)
+            ).text
+            val episodes = tryParseJson<NativeDetailResponse>(decryptIfNeeded(resRaw))?.data?.info?.episodeList
+                ?: return null
+            episodes.firstOrNull { ep ->
+                (!episodeId.isNullOrBlank() && ep.id == episodeId) ||
+                    (index != null && ep.index == index)
+            } ?: episodes.firstOrNull { index != null && it.index == index }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         ensureSession()
         val cat = nativeCategories.find { it.key == request.data } ?: throw ErrorLoadingException("Kategori tidak ditemukan")
@@ -274,7 +324,12 @@ class FreeReels : MainAPI() {
     private suspend fun resolveSeriesId(input: String): String {
         val trimmed = input.trim()
         Regex("/share/episode/([A-Za-z0-9]+)").find(trimmed)?.let { return it.groupValues[1] }
-        if (!trimmed.contains("/l/")) return trimmed.substringAfterLast("/").substringBefore("?")
+        // Tautan detail memakai query, mis. https://m.mydramawave.com/detail?id=xxxx
+        Regex("[?&](?:id|series_id|series_key)=([A-Za-z0-9]+)").find(trimmed)?.let { return it.groupValues[1] }
+        if (!trimmed.contains("/l/")) {
+            return trimmed.substringBefore("?").substringBefore("#").trimEnd('/')
+                .substringAfterLast("/").ifBlank { trimmed }
+        }
 
         return try {
             val response = app.get(
@@ -283,6 +338,7 @@ class FreeReels : MainAPI() {
             )
             val finalUrl = response.url
             Regex("/share/episode/([A-Za-z0-9]+)").find(finalUrl)?.groupValues?.get(1)
+                ?: Regex("[?&](?:id|series_id|series_key)=([A-Za-z0-9]+)").find(finalUrl)?.groupValues?.get(1)
                 ?: Regex("/share/episode/([A-Za-z0-9]+)").find(response.text)?.groupValues?.get(1)
                 ?: trimmed.substringAfterLast("/").substringBefore("?")
         } catch (e: Exception) {
@@ -316,18 +372,21 @@ class FreeReels : MainAPI() {
         val episodeList = mutableListOf<Episode>()
         
         if (info != null && !info.episodeList.isNullOrEmpty()) {
-            info.episodeList.forEach { ep ->
+            info.episodeList.sortedBy { it.index ?: Int.MAX_VALUE }.forEach { ep ->
                 val episodeName = ep.name?.takeIf { it.isNotBlank() && !it.equals(mainTitle, ignoreCase = true) }
                     ?: "Episode ${ep.index ?: (episodeList.size + 1)}"
-                episodeList.add(newEpisode(ep.toJson()) {
+                episodeList.add(newEpisode(EpisodePlayData(seriesId, ep).toJson()) {
                     this.name = episodeName
                     this.episode = ep.index
-                    this.posterUrl = fixUrlNull(ep.cover) ?: mainCover 
+                    this.posterUrl = fixUrlNull(ep.cover) ?: mainCover
+                    if (isLockedEpisode(ep)) {
+                        this.description = "Terkunci - episode berbayar, perlu dibuka di aplikasi resmi"
+                    }
                 })
             }
         } else if (nativeItem?.episodeInfo != null && hasPlayableSource(nativeItem.episodeInfo)) {
             val ep = nativeItem.episodeInfo
-            episodeList.add(newEpisode(ep.toJson()) {
+            episodeList.add(newEpisode(EpisodePlayData(seriesId, ep).toJson()) {
                 this.name = ep.name ?: mainTitle
                 this.episode = ep.index ?: 1
                 this.posterUrl = fixUrlNull(ep.cover) ?: mainCover 
@@ -349,23 +408,42 @@ class FreeReels : MainAPI() {
     }
 
     override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
-        val ep = tryParseJson<NativeEpisode>(data) ?: return false
-        val videoUrl = ep.externalAudioH264 ?: ep.externalAudioH265 ?: ep.m3u8Url ?: ep.videoUrl
-        var found = false
-        
-        if (!videoUrl.isNullOrBlank()) {
-            found = true
-            val isM3u8 = videoUrl.contains(".m3u8")
-            callback.invoke(newExtractorLink(source = name, name = name, url = videoUrl, type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO) {
-                this.headers = mapOf("Origin" to "https://m.mydramawave.com", "Referer" to "https://m.mydramawave.com/")
-            })
+        val payload = tryParseJson<EpisodePlayData>(data)
+        var ep = payload?.ep ?: tryParseJson<NativeEpisode>(data)
+            ?: throw ErrorLoadingException("Data episode tidak valid.")
+        var videoUrl = pickVideoUrl(ep)
+
+        // URL episode gratis dapat kedaluwarsa / berubah. Ambil ulang data episode
+        // dari server bila data tersimpan tidak lagi punya sumber video.
+        val seriesKey = payload?.seriesKey
+        if (videoUrl == null && !seriesKey.isNullOrBlank()) {
+            val fresh = fetchEpisodeFromApi(seriesKey, ep.id, ep.index)
+            if (fresh != null) {
+                ep = fresh
+                videoUrl = pickVideoUrl(fresh)
+            }
         }
+
+        if (videoUrl == null) {
+            val label = ep.index?.let { "Episode $it" } ?: "Episode ini"
+            if (isLockedEpisode(ep)) {
+                throw ErrorLoadingException("$label terkunci di server (episode berbayar). Buka di aplikasi/web resmi untuk membuka episode ini.")
+            }
+            throw ErrorLoadingException("$label tidak memiliki sumber video yang bisa diputar saat ini.")
+        }
+
+        val isM3u8 = videoUrl.contains(".m3u8", ignoreCase = true)
+        callback.invoke(newExtractorLink(source = name, name = name, url = videoUrl, type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO) {
+            this.headers = mapOf("Origin" to "https://m.mydramawave.com", "Referer" to "https://m.mydramawave.com/")
+        })
 
         ep.subtitleList?.forEach { sub ->
             val subUrl = sub.vtt ?: sub.subtitle
-            if (!subUrl.isNullOrBlank()) subtitleCallback.invoke(newSubtitleFile(sub.language ?: "id", fixUrl(subUrl)))
+            if (!subUrl.isNullOrBlank()) {
+                subtitleCallback.invoke(newSubtitleFile(sub.displayName ?: sub.language ?: "id", fixUrl(subUrl)))
+            }
         }
-        return found
+        return true
     }
 }
 
@@ -411,10 +489,20 @@ data class DramaInfo(
     @JsonProperty("episode_list") val episodeList: List<NativeEpisode>?
 )
 
+/** Data yang disimpan pada setiap episode CloudStream: kunci seri + data episode asli. */
+data class EpisodePlayData(
+    @JsonProperty("series_key") val seriesKey: String?,
+    @JsonProperty("ep") val ep: NativeEpisode?
+)
+
 data class NativeEpisode(
+    @JsonProperty("id") val id: String?,
     @JsonProperty("index") val index: Int?, 
     @JsonProperty("name") val name: String?,
     @JsonProperty("cover") val cover: String?,
+    @JsonProperty("unlock") val unlock: Boolean?,
+    @JsonProperty("video_type") val videoType: String?,
+    @JsonProperty("episode_price") val episodePrice: Int?,
     @JsonProperty("external_audio_h264_m3u8") val externalAudioH264: String?,
     @JsonProperty("external_audio_h265_m3u8") val externalAudioH265: String?,
     @JsonProperty("m3u8_url") val m3u8Url: String?, 
