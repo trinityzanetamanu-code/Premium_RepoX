@@ -170,7 +170,7 @@
     {
         "url": "https://raw.githubusercontent.com/trinityzanetamanu-code/Premium_RepoX/builds/FreeReels.cs3",
         "status": 1,
-        "version": 32,
+        "version": 33,
         "name": "FreeReels",
         "internalName": "FreeReels",
         "authors": [
@@ -187,7 +187,7 @@
         ],
         "iconUrl": "https://free-reels.com/free-reels.png",
         "apiVersion": 1,
-        "fileHash": "sha256-8a7ccae0648226b61f7e06293bca74caaa629ba2c7908cd9ce8a619a8db77076"
+        "fileHash": "sha256-f4195607300613b046ba4e25b2a76af3fec704742b25ed674d91c5536aa1f56b"
     },
     {
         "url": "https://raw.githubusercontent.com/trinityzanetamanu-code/Premium_RepoX/builds/IdlixProvider.cs3",
