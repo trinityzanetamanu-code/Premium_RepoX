@@ -10,11 +10,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -354,51 +356,12 @@ class PodjavProvider : MainAPI() {
         }
     }
 
-    private suspend fun downloadSubtitle(
-        job: SubtitleJob,
-        initialInfo: SubtitleInfo,
-        pid: String,
-        bid: String,
-        durationSeconds: Int,
-        referer: String
-    ) {
-        val segmentCues = ConcurrentHashMap<Int, List<SubtitleCue>>()
+    private suspend fun downloadSubtitle(task: SubtitleTask) {
+        val initialInfo = task.info ?: return
         val abortFlag = AtomicBoolean(false)
         val infoRef = AtomicReference(initialInfo)
         val refreshMutex = Mutex()
-        val rateMutex = Mutex()
-        var nextSlot = 0L
-        var pausedUntil = 0L
-        var spacingMs = 250L
-        var rateLimitStrikes = 0
-
-        suspend fun throttle(): Boolean {
-            rateMutex.withLock {
-                while (true) {
-                    if (job.cancelled || abortFlag.get()) return false
-                    val now = System.currentTimeMillis()
-                    val target = maxOf(nextSlot, pausedUntil)
-                    if (target <= now) {
-                        nextSlot = now + spacingMs
-                        return true
-                    }
-                    delay(minOf(target - now, 1000L))
-                }
-            }
-        }
-
-        suspend fun noteRateLimited(retryAfterSeconds: Long) {
-            rateMutex.withLock {
-                val now = System.currentTimeMillis()
-                if (now >= pausedUntil) {
-                    rateLimitStrikes = minOf(rateLimitStrikes + 1, 4)
-                }
-                val baseSeconds = maxOf(5L, retryAfterSeconds)
-                val backoffSeconds = baseSeconds * (1L shl (rateLimitStrikes - 1).coerceAtLeast(0))
-                pausedUntil = maxOf(pausedUntil, now + backoffSeconds * 1000L)
-                spacingMs = minOf(maxOf(spacingMs * 2, 250L), 1500L)
-            }
-        }
+        val rateLimiter = PodjavSubtitleCache.rateLimiter(task.pid)
 
         suspend fun refreshInfo(used: SubtitleInfo): SubtitleInfo? {
             return refreshMutex.withLock {
@@ -406,8 +369,8 @@ class PodjavProvider : MainAPI() {
                 if (current.url != used.url) return@withLock current
                 var fresh: SubtitleInfo? = null
                 for (attempt in 0 until 2) {
-                    if (abortFlag.get() || job.cancelled) break
-                    fresh = fetchSubtitleInfo(pid, bid, referer)
+                    if (abortFlag.get()) break
+                    fresh = fetchSubtitleInfo(task.pid, task.bid, task.referer)
                     if (fresh != null) break
                     delay(1500L * (attempt + 1))
                 }
@@ -421,9 +384,9 @@ class PodjavProvider : MainAPI() {
             }
         }
 
-        suspend fun fetchSegment(index: Int, segmented: Boolean): List<SubtitleCue>? {
+        suspend fun fetchSegment(index: Int, segmented: Boolean): Boolean {
             var attempt = 0
-            while (!job.cancelled && !abortFlag.get()) {
+            while (!abortFlag.get()) {
                 val info = infoRef.get()
                 val separator = if (info.url.contains("?")) "&" else "?"
                 val url = if (segmented) {
@@ -431,12 +394,12 @@ class PodjavProvider : MainAPI() {
                 } else {
                     "${info.url}${separator}m=x"
                 }
-                if (!throttle()) return null
-                if (job.cancelled || abortFlag.get()) return null
+                if (!rateLimiter.acquire { abortFlag.get() }) return false
+                if (abortFlag.get()) return false
                 val response = try {
                     app.get(
                         url,
-                        referer = referer,
+                        referer = task.referer,
                         headers = mapOf("Accept" to "*/*"),
                         timeout = 25
                     )
@@ -445,7 +408,7 @@ class PodjavProvider : MainAPI() {
                 }
                 if (response == null) {
                     attempt++
-                    if (attempt >= 5) return null
+                    if (attempt >= 5) return false
                     delay(minOf(5000L, 1000L * attempt))
                     continue
                 }
@@ -462,9 +425,10 @@ class PodjavProvider : MainAPI() {
                                 attempt++
                                 continue
                             }
-                            return null
+                            return false
                         }
-                        return parseSubtitleCues(decoded)
+                        task.storeSegment(index, decoded)
+                        return true
                     }
                     response.code == 403 -> {
                         if (attempt < 4) {
@@ -472,76 +436,133 @@ class PodjavProvider : MainAPI() {
                             attempt++
                             continue
                         }
-                        return null
+                        return false
                     }
                     response.code == 429 -> {
-                        val retryAfter = response.headers["Retry-After"]?.trim()?.toLongOrNull() ?: 5L
-                        noteRateLimited(retryAfter)
+                        rateLimiter.noteRateLimited()
                         attempt++
-                        if (attempt > 50) return null
+                        if (attempt > 6) return false
                     }
                     response.code in 500..599 || response.code == 408 -> {
                         attempt++
-                        if (attempt >= 5) return null
+                        if (attempt >= 5) return false
                         delay(minOf(8000L, 1000L * attempt))
                     }
                     else -> {
                         attempt++
-                        if (attempt >= 3) return null
+                        if (attempt >= 3) return false
                         delay(1500L * attempt)
                     }
                 }
             }
-            return null
+            return false
+        }
+
+        suspend fun runBatch(batch: List<Int>, segmented: Boolean, signalEarly: Boolean) {
+            if (batch.isEmpty()) return
+            val cursor = AtomicInteger(0)
+            val batchStart = System.currentTimeMillis()
+            coroutineScope {
+                val workers = (0 until minOf(SUBTITLE_DOWNLOAD_WORKERS, batch.size)).map {
+                    async(Dispatchers.IO) {
+                        while (!abortFlag.get()) {
+                            val position = cursor.getAndIncrement()
+                            if (position >= batch.size) break
+                            val index = batch[position]
+                            if (task.hasSegment(index)) continue
+                            try {
+                                fetchSegment(index, segmented)
+                            } catch (e: Exception) {
+                                // Keep other segments in this batch running.
+                            }
+                        }
+                    }
+                }
+                if (signalEarly && !task.initialReady) {
+                    val watcher = launch {
+                        while (!workers.all { it.isCompleted }) {
+                            delay(200L)
+                            if (!task.hasAnyCue()) continue
+                            val elapsed = System.currentTimeMillis() - batchStart
+                            val hasPrefix = task.hasContiguousPrefix(MIN_INITIAL_SEGMENTS)
+                            if ((elapsed >= INITIAL_READY_GRACE_MS && hasPrefix) ||
+                                elapsed >= INITIAL_READY_MAX_WAIT_MS
+                            ) {
+                                task.markInitialReady()
+                                break
+                            }
+                        }
+                    }
+                    try {
+                        workers.awaitAll()
+                    } finally {
+                        watcher.cancel()
+                    }
+                } else {
+                    workers.awaitAll()
+                }
+            }
+            if (signalEarly && !task.initialReady && task.hasAnyCue()) task.markInitialReady()
         }
 
         try {
             val segSeconds = initialInfo.segSeconds ?: 0
             val segmented = segSeconds > 0
-            if (segmented && durationSeconds <= 0) {
-                var index = 0
-                var emptyStreak = 0
-                var sawCue = false
-                while (index < 600 && !job.cancelled && !abortFlag.get()) {
-                    val cues = fetchSegment(index, true)
-                    if (cues != null) {
-                        if (cues.isNotEmpty()) {
-                            segmentCues[index] = cues
-                            sawCue = true
-                            emptyStreak = 0
-                        } else if (sawCue) {
-                            emptyStreak++
-                            if (emptyStreak >= 2) break
-                        }
+            if (!segmented) {
+                if (!task.hasSegment(0)) {
+                    runBatch(listOf(0), false, true)
+                } else {
+                    task.markInitialReady()
+                }
+                if (task.hasSegment(0)) task.markComplete()
+            } else if (task.durationSeconds > 0) {
+                val expected = ((task.durationSeconds + segSeconds - 1L) / segSeconds)
+                    .toInt()
+                    .coerceIn(1, SUBTITLE_MAX_SEGMENTS)
+                var cursor = 0
+                while (!task.completedAll && !abortFlag.get() && cursor < expected) {
+                    val batch = mutableListOf<Int>()
+                    while (cursor < expected && batch.size < SUBTITLE_RATE_MAX_REQUESTS) {
+                        if (!task.hasSegment(cursor)) batch.add(cursor)
+                        cursor++
                     }
-                    index++
+                    if (batch.isEmpty()) continue
+                    val before = task.fetchedCount()
+                    runBatch(batch, true, true)
+                    if (task.fetchedCount() == before) break
+                    if (task.hasAllKnownSegments(expected)) task.markComplete()
                 }
             } else {
-                val count = if (segmented) {
-                    ((durationSeconds + segSeconds - 1) / segSeconds).coerceAtLeast(1)
-                } else {
-                    1
-                }
-                val cursor = AtomicInteger(0)
-                val workers = minOf(3, count)
-                coroutineScope {
-                    (0 until workers).map {
-                        async(Dispatchers.IO) {
-                            while (!job.cancelled && !abortFlag.get()) {
-                                val index = cursor.getAndIncrement()
-                                if (index >= count) break
-                                val cues = fetchSegment(index, segmented)
-                                if (cues != null) segmentCues[index] = cues
-                            }
-                        }
-                    }.awaitAll()
+                while (!task.completedAll && !abortFlag.get()) {
+                    val start = task.firstMissingSequentialIndex(SUBTITLE_MAX_SEGMENTS)
+                    if (start == null) {
+                        task.markComplete()
+                        break
+                    }
+                    val batch = mutableListOf<Int>()
+                    var index = start
+                    while (index < SUBTITLE_MAX_SEGMENTS && batch.size < SUBTITLE_RATE_MAX_REQUESTS) {
+                        if (!task.hasSegment(index)) batch.add(index)
+                        index++
+                    }
+                    if (batch.isEmpty()) {
+                        task.markComplete()
+                        break
+                    }
+                    val before = task.fetchedCount()
+                    runBatch(batch, true, true)
+                    if (task.fetchedCount() == before) break
+                    if (task.detectUnknownEnd() != null) {
+                        task.markComplete(persist = false)
+                        break
+                    }
                 }
             }
         } catch (e: Exception) {
             // Serve whatever was decoded before the error.
         } finally {
-            val merged = buildVtt(segmentCues.values.flatten())
-            job.finish(merged)
+            task.markInitialReady()
+            task.finishRun()
         }
     }
 
@@ -604,27 +625,57 @@ class PodjavProvider : MainAPI() {
             val bid = videoElement.attr("data-blog-id").trim().ifBlank { "1" }
 
             if (pid.isNotBlank()) {
-                val subtitleInfo = fetchSubtitleInfo(pid, bid, data)
-                if (subtitleInfo != null) {
+                val subtitleId = PodjavSubtitleCache.sanitizeId(if (bid == "1") pid else "${pid}_$bid")
+                val hasCompleteCache = PodjavSubtitleCache.isComplete(subtitleId)
+                val runningTask = if (hasCompleteCache) null else PodjavSubtitleServer.find(subtitleId)?.takeIf { it.running }
+                val hasCachedSubtitle = hasCompleteCache || PodjavSubtitleCache.hasContent(subtitleId)
+                val subtitleInfo = when {
+                    hasCompleteCache -> null
+                    runningTask != null -> runningTask.info
+                    else -> fetchSubtitleInfo(pid, bid, data)
+                }
+                if (subtitleInfo != null || hasCachedSubtitle || runningTask != null) {
                     val firstMeta = subtitleSources.firstOrNull()
                     val subLabel = firstMeta?.label?.takeIf { it.isNotBlank() } ?: "Indonesia"
                     val durationSeconds = extractDurationSeconds(document)
-                    val job = SubtitleJob()
-                    val localUrl = PodjavSubtitleServer.publish(pid, job)
+                    val task = runningTask ?: PodjavSubtitleServer.obtain(subtitleId) { key ->
+                        SubtitleTask(
+                            id = key,
+                            pid = pid,
+                            bid = bid,
+                            initialInfo = subtitleInfo,
+                            initialDurationSeconds = durationSeconds,
+                            initialReferer = data
+                        )
+                    }
+                    val localUrl = PodjavSubtitleServer.publish(subtitleId, task)
                     if (localUrl != null) {
-                        thread(isDaemon = true, name = "PodjavSubtitleDownload-$pid") {
-                            runBlocking(Dispatchers.IO) {
-                                downloadSubtitle(
-                                    job = job,
-                                    initialInfo = subtitleInfo,
-                                    pid = pid,
-                                    bid = bid,
-                                    durationSeconds = durationSeconds,
-                                    referer = data
-                                )
+                        if (subtitleInfo != null) {
+                            if (task.prepareAndBeginRun(subtitleInfo, durationSeconds, data)) {
+                                try {
+                                    thread(isDaemon = true, name = "PodjavSubtitleDownload-$subtitleId") {
+                                        try {
+                                            runBlocking(Dispatchers.IO) {
+                                                downloadSubtitle(task)
+                                            }
+                                        } catch (e: Throwable) {
+                                            task.finishRun()
+                                        }
+                                    }
+                                } catch (e: Throwable) {
+                                    task.finishRun()
+                                }
+                            } else if (!task.running) {
+                                task.releaseCachePin()
                             }
+                        } else if (!task.running) {
+                            task.markInitialReady()
+                            task.releaseCachePin()
                         }
                         subtitleCallback.invoke(newSubtitleFile(subLabel, localUrl))
+                    } else {
+                        if (!task.running) task.releaseCachePin()
+                        emitDirectSubtitles(subtitleSources, subtitleCallback)
                     }
                 } else {
                     emitDirectSubtitles(subtitleSources, subtitleCallback)
@@ -742,24 +793,576 @@ private data class SubtitleCue(
     val text: String
 )
 
-private class SubtitleJob {
-    private val done = CountDownLatch(1)
+private const val SUBTITLE_RATE_WINDOW_MS = 62_000L
+private const val SUBTITLE_RATE_MAX_REQUESTS = 40
+private const val SUBTITLE_DOWNLOAD_WORKERS = 5
+private const val SUBTITLE_MAX_SEGMENTS = 600
+private const val INITIAL_READY_GRACE_MS = 8_000L
+private const val INITIAL_READY_MAX_WAIT_MS = 20_000L
+private const val MIN_INITIAL_SEGMENTS = 8
+private const val MAX_CACHED_SUBTITLES = 8
+
+private class SubtitleTask(
+    val id: String,
+    val pid: String,
+    val bid: String,
+    initialInfo: SubtitleInfo?,
+    initialDurationSeconds: Int,
+    initialReferer: String
+) {
+    private val stateLock = Any()
+    private val cachePinned = AtomicBoolean(false)
+    @Volatile
+    private var initialLatch = CountDownLatch(1)
+    private val segments = ConcurrentHashMap<Int, List<SubtitleCue>>()
 
     @Volatile
-    var finalContent: String? = null
+    var initialReady: Boolean = false
 
     @Volatile
-    var cancelled: Boolean = false
+    var completedAll: Boolean = false
+
+    @Volatile
+    var running: Boolean = false
 
     @Volatile
     var sequence: Long = 0
 
-    fun finish(content: String) {
-        if (finalContent == null) finalContent = content
-        done.countDown()
+    @Volatile
+    var info: SubtitleInfo? = initialInfo
+
+    @Volatile
+    var durationSeconds: Int = initialDurationSeconds
+
+    @Volatile
+    var referer: String = initialReferer
+
+    @Volatile
+    private var snapshotDirty: Boolean = true
+
+    @Volatile
+    private var snapshotCache: String = "WEBVTT\n\n"
+
+    init {
+        val cached = PodjavSubtitleCache.readAndPin(id)
+        cachePinned.set(true)
+        for ((index, raw) in cached.segments) {
+            segments[index] = parseSubtitleCues(raw)
+        }
+        synchronized(stateLock) {
+            completedAll = cached.complete || (info != null && hasVerifiedAllLocked())
+            if (completedAll && !cached.complete) {
+                PodjavSubtitleCache.markComplete(id, segments.keys.toList())
+            }
+        }
+        if (segments.isNotEmpty() || completedAll) {
+            initialReady = true
+            initialLatch.countDown()
+        }
     }
 
-    fun awaitDone(timeoutMs: Long): Boolean = done.await(timeoutMs, TimeUnit.MILLISECONDS)
+    private fun ensureCachePinned() {
+        if (cachePinned.compareAndSet(false, true)) {
+            PodjavSubtitleCache.pin(id)
+        }
+    }
+
+    fun releaseCachePin() {
+        if (cachePinned.compareAndSet(true, false)) {
+            PodjavSubtitleCache.unpin(id)
+        }
+    }
+
+    private fun detectUnknownEndLocked(): Int? {
+        var index = 0
+        var sawCue = false
+        var emptyStreak = 0
+        while (index < SUBTITLE_MAX_SEGMENTS && segments.containsKey(index)) {
+            val cues = segments[index].orEmpty()
+            if (cues.isNotEmpty()) {
+                sawCue = true
+                emptyStreak = 0
+            } else if (sawCue) {
+                emptyStreak++
+                if (emptyStreak >= 2) return index
+            }
+            index++
+        }
+        return null
+    }
+
+    private fun hasVerifiedAllLocked(): Boolean {
+        val currentInfo = info ?: return false
+        val segSeconds = currentInfo.segSeconds ?: 0
+        if (segSeconds <= 0) return segments.containsKey(0)
+        if (durationSeconds <= 0) return false
+        val count = ((durationSeconds + segSeconds - 1L) / segSeconds)
+            .toInt()
+            .coerceIn(1, SUBTITLE_MAX_SEGMENTS)
+        for (index in 0 until count) {
+            if (!segments.containsKey(index)) return false
+        }
+        return count > 0
+    }
+
+    fun prepareAndBeginRun(newInfo: SubtitleInfo, newDurationSeconds: Int, newReferer: String): Boolean {
+        synchronized(stateLock) {
+            if (running) return false
+            info = newInfo
+            durationSeconds = newDurationSeconds
+            referer = newReferer
+            if (!completedAll && hasVerifiedAllLocked()) {
+                completedAll = true
+                PodjavSubtitleCache.markComplete(id, segments.keys.toList())
+            }
+            if (completedAll) {
+                markInitialReady()
+                return false
+            }
+            initialReady = false
+            initialLatch = CountDownLatch(1)
+            ensureCachePinned()
+            running = true
+            return true
+        }
+    }
+
+    fun hasSegment(index: Int): Boolean = segments.containsKey(index)
+
+    fun fetchedCount(): Int = segments.size
+
+    fun hasAnyCue(): Boolean = segments.values.any { it.isNotEmpty() }
+
+    fun hasContiguousPrefix(count: Int): Boolean {
+        for (index in 0 until count) {
+            if (!segments.containsKey(index)) return false
+        }
+        return true
+    }
+
+    fun firstMissingSequentialIndex(limit: Int): Int? {
+        for (index in 0 until limit) {
+            if (!segments.containsKey(index)) return index
+        }
+        return null
+    }
+
+    fun detectUnknownEnd(): Int? = detectUnknownEndLocked()
+
+    fun hasAllKnownSegments(count: Int): Boolean {
+        for (index in 0 until count) {
+            if (!segments.containsKey(index)) return false
+        }
+        return true
+    }
+
+    fun storeSegment(index: Int, content: String) {
+        val cues = parseSubtitleCues(content)
+        PodjavSubtitleCache.putSegment(id, index, content)
+        synchronized(stateLock) {
+            segments[index] = cues
+            snapshotDirty = true
+            if (!completedAll && hasVerifiedAllLocked()) {
+                completedAll = true
+                PodjavSubtitleCache.markComplete(id, segments.keys.toList())
+            }
+        }
+    }
+
+    fun markComplete(persist: Boolean = true) {
+        synchronized(stateLock) {
+            if (!completedAll) completedAll = true
+            if (persist) PodjavSubtitleCache.markComplete(id, segments.keys.toList())
+        }
+        markInitialReady()
+    }
+
+    fun markInitialReady() {
+        initialReady = true
+        initialLatch.countDown()
+    }
+
+    fun awaitInitialReady(timeoutMs: Long): Boolean =
+        initialReady || initialLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+
+    fun finishRun() {
+        synchronized(stateLock) {
+            if (!completedAll && hasVerifiedAllLocked()) {
+                completedAll = true
+                PodjavSubtitleCache.markComplete(id, segments.keys.toList())
+            }
+            running = false
+            releaseCachePin()
+            markInitialReady()
+        }
+    }
+
+    fun snapshot(): String {
+        if (!snapshotDirty) return snapshotCache
+        synchronized(stateLock) {
+            if (!snapshotDirty) return snapshotCache
+            val merged = ArrayList<SubtitleCue>()
+            for (index in segments.keys.sorted()) {
+                segments[index]?.let { merged.addAll(it) }
+            }
+            snapshotCache = buildVtt(merged)
+            snapshotDirty = false
+            return snapshotCache
+        }
+    }
+}
+
+private data class CachedSubtitleData(
+    val segments: Map<Int, String>,
+    val complete: Boolean
+)
+
+private class CachedSubtitleEntry {
+    val segments = ConcurrentHashMap<Int, String>()
+
+    @Volatile
+    var complete: Boolean = false
+
+    @Volatile
+    var lastAccess: Long = 0L
+}
+
+private object PodjavSubtitleCache {
+    private val entries = ConcurrentHashMap<String, CachedSubtitleEntry>()
+    private val rateLimiters = ConcurrentHashMap<String, SubtitleRateLimiter>()
+    private val activeIds = ConcurrentHashMap<String, AtomicInteger>()
+    private val lock = Any()
+
+    private fun baseDir(): File {
+        val root = try {
+            val context = CloudStreamApp.context
+            if (context != null) context.filesDir else null
+        } catch (e: Throwable) {
+            null
+        } ?: File(System.getProperty("java.io.tmpdir") ?: ".", "podjav-fallback")
+        return File(root, "podjav_subtitles")
+    }
+
+    fun sanitizeId(raw: String): String {
+        val cleaned = raw.trim().replace(Regex("""[^A-Za-z0-9_-]"""), "_")
+        return cleaned.ifBlank { "subtitle" }
+    }
+
+    private fun cacheDir(id: String): File = File(File(baseDir(), "cache"), sanitizeId(id))
+
+    private fun segmentFileName(index: Int): String =
+        String.format(Locale.US, "seg_%06d.vtt", index)
+
+    private fun entry(rawId: String): CachedSubtitleEntry {
+        val id = sanitizeId(rawId)
+        entries[id]?.let {
+            it.lastAccess = System.currentTimeMillis()
+            return it
+        }
+        synchronized(lock) {
+            entries[id]?.let {
+                it.lastAccess = System.currentTimeMillis()
+                return it
+            }
+            val loaded = CachedSubtitleEntry()
+            try {
+                val dir = cacheDir(id)
+                if (dir.isDirectory) {
+                    dir.listFiles()?.forEach { file ->
+                        if (file.name.startsWith("seg_") && file.name.endsWith(".vtt")) {
+                            val index = file.name
+                                .removePrefix("seg_")
+                                .removeSuffix(".vtt")
+                                .toIntOrNull()
+                            if (index != null) {
+                                try {
+                                    loaded.segments[index] = file.readText(Charsets.UTF_8)
+                                } catch (e: Exception) {
+                                    // Ignore unreadable cache entries.
+                                }
+                            }
+                        }
+                    }
+                    loaded.complete = validateCompleteMarker(dir, loaded.segments)
+                    dir.setLastModified(System.currentTimeMillis())
+                }
+            } catch (e: Throwable) {
+                // Cache is optional; in-memory data still works.
+            }
+            loaded.lastAccess = System.currentTimeMillis()
+            entries[id] = loaded
+            cleanupLocked(id)
+            return loaded
+        }
+    }
+
+    private fun validateCompleteMarker(dir: File, segments: Map<Int, String>): Boolean {
+        val marker = File(dir, "complete.marker")
+        if (!marker.isFile) return false
+        return try {
+            val raw = marker.readText(Charsets.UTF_8).trim()
+            if (raw.isEmpty()) return false
+            val tokens = raw.split(',')
+            val listed = tokens.mapNotNull { it.trim().toIntOrNull() }
+            if (listed.isEmpty() || listed.size != tokens.size) return false
+            val listedSet = listed.toSet()
+            if (listedSet.size != listed.size) return false
+            listedSet.all { segments.containsKey(it) } && segments.keys.all { it in listedSet }
+        } catch (e: Throwable) {
+            false
+        }
+    }
+
+    private fun pinLocked(id: String) {
+        val counter = activeIds[id]
+        if (counter == null) {
+            activeIds[id] = AtomicInteger(1)
+        } else {
+            counter.incrementAndGet()
+        }
+    }
+
+    fun pin(rawId: String) {
+        val id = sanitizeId(rawId)
+        synchronized(lock) {
+            pinLocked(id)
+        }
+    }
+
+    fun unpin(rawId: String) {
+        val id = sanitizeId(rawId)
+        synchronized(lock) {
+            val counter = activeIds[id] ?: return
+            if (counter.decrementAndGet() <= 0) {
+                activeIds.remove(id)
+            }
+        }
+    }
+
+    fun setActive(rawId: String, active: Boolean) {
+        if (active) pin(rawId) else unpin(rawId)
+    }
+
+    private fun cleanupLocked(keepId: String) {
+        try {
+            val cacheRoot = File(baseDir(), "cache")
+            val dirs = cacheRoot.listFiles { file -> file.isDirectory } ?: return
+            val activeOthers = dirs.count { it.name != keepId && activeIds.containsKey(it.name) }
+            val others = dirs
+                .filter { it.name != keepId && !activeIds.containsKey(it.name) }
+                .sortedByDescending { it.lastModified() }
+            val allowedOthers = (MAX_CACHED_SUBTITLES - 1 - activeOthers).coerceAtLeast(0)
+            for (dir in others.drop(allowedOthers)) {
+                dir.deleteRecursively()
+                entries.remove(dir.name)
+            }
+        } catch (e: Throwable) {
+            // Best-effort eviction only.
+        }
+    }
+
+    fun readAndPin(rawId: String): CachedSubtitleData {
+        val id = sanitizeId(rawId)
+        synchronized(lock) {
+            pinLocked(id)
+            val cached = entry(id)
+            val copy = HashMap<Int, String>(cached.segments)
+            return CachedSubtitleData(copy, cached.complete)
+        }
+    }
+
+    fun hasContent(rawId: String): Boolean {
+        val cached = entry(rawId)
+        return cached.complete || cached.segments.isNotEmpty()
+    }
+
+    fun isComplete(rawId: String): Boolean = entry(rawId).complete
+
+    fun putSegment(rawId: String, index: Int, content: String) {
+        val id = sanitizeId(rawId)
+        val cached = entry(id)
+        cached.segments[index] = content
+        cached.lastAccess = System.currentTimeMillis()
+        try {
+            val dir = cacheDir(id)
+            if (!dir.exists()) dir.mkdirs()
+            dir.setLastModified(System.currentTimeMillis())
+            val target = File(dir, segmentFileName(index))
+            val temp = File(dir, target.name + ".tmp")
+            temp.writeText(content, Charsets.UTF_8)
+            if (!temp.renameTo(target)) {
+                target.writeText(content, Charsets.UTF_8)
+                temp.delete()
+            }
+        } catch (e: Throwable) {
+            // Cache is optional; the active task still has the decoded segment.
+        }
+    }
+
+    fun markComplete(rawId: String, expectedIndices: Collection<Int>? = null) {
+        val id = sanitizeId(rawId)
+        val cached = entry(id)
+        val indices = (expectedIndices ?: cached.segments.keys.toList())
+            .filter { it >= 0 }
+            .distinct()
+            .sorted()
+        if (indices.isEmpty()) return
+        cached.lastAccess = System.currentTimeMillis()
+        if (!indices.all { cached.segments.containsKey(it) }) {
+            cached.complete = false
+            try {
+                File(cacheDir(id), "complete.marker").delete()
+            } catch (e: Throwable) {
+                // Best-effort cleanup of stale marker.
+            }
+            return
+        }
+        try {
+            val dir = cacheDir(id)
+            if (!dir.exists()) dir.mkdirs()
+            dir.setLastModified(System.currentTimeMillis())
+            val marker = File(dir, "complete.marker")
+            val temp = File(dir, marker.name + ".tmp")
+            val content = indices.joinToString(",")
+            temp.writeText(content, Charsets.UTF_8)
+            val written = if (!temp.renameTo(marker)) {
+                try {
+                    marker.writeText(content, Charsets.UTF_8)
+                    temp.delete()
+                    true
+                } catch (e: Throwable) {
+                    temp.delete()
+                    false
+                }
+            } else {
+                true
+            }
+            if (written) cached.complete = true
+        } catch (e: Throwable) {
+            // Cache is optional; completion will be re-verified on next load.
+        }
+    }
+
+    fun rateLimiter(rawKey: String): SubtitleRateLimiter {
+        val key = sanitizeId(rawKey)
+        synchronized(lock) {
+            return rateLimiters[key] ?: SubtitleRateLimiter(key).also {
+                rateLimiters[key] = it
+            }
+        }
+    }
+
+    fun rateFile(rawKey: String): File? {
+        return try {
+            val dir = File(baseDir(), "rate")
+            if (!dir.exists()) dir.mkdirs()
+            File(dir, sanitizeId(rawKey) + ".txt")
+        } catch (e: Throwable) {
+            null
+        }
+    }
+}
+
+private class SubtitleRateLimiter(private val key: String) {
+    private val lock = Any()
+    private val requests = ArrayList<Long>()
+    private val stateFile: File? = PodjavSubtitleCache.rateFile(key)
+    private val cooldownFile: File? = stateFile?.let { File(it.parentFile, key + ".cooldown") }
+    private var cooldownUntil: Long = 0L
+
+    init {
+        try {
+            val now = System.currentTimeMillis()
+            stateFile?.readLines()?.forEach { line ->
+                val timestamp = line.trim().toLongOrNull()
+                if (timestamp != null &&
+                    timestamp <= now + 5000L &&
+                    now - timestamp < SUBTITLE_RATE_WINDOW_MS
+                ) {
+                    requests.add(timestamp)
+                }
+            }
+            requests.sort()
+        } catch (e: Throwable) {
+            // Ignore unreadable limiter state.
+        }
+        try {
+            val now = System.currentTimeMillis()
+            val savedCooldown = cooldownFile?.takeIf { it.isFile }?.readText(Charsets.UTF_8)?.trim()?.toLongOrNull()
+            if (savedCooldown != null && savedCooldown > now) {
+                cooldownUntil = savedCooldown
+            }
+        } catch (e: Throwable) {
+            // Ignore unreadable cooldown state.
+        }
+    }
+
+    private fun persistLocked() {
+        try {
+            val file = stateFile ?: return
+            val parent = file.parentFile
+            if (parent != null && !parent.exists()) parent.mkdirs()
+            val content = requests.joinToString("\n")
+            val temp = File(parent, file.name + ".tmp")
+            temp.writeText(content, Charsets.UTF_8)
+            if (!temp.renameTo(file)) {
+                file.writeText(content, Charsets.UTF_8)
+                temp.delete()
+            }
+        } catch (e: Throwable) {
+            // Limiter still works in memory if disk persistence fails.
+        }
+    }
+
+    suspend fun acquire(cancelled: () -> Boolean): Boolean {
+        while (true) {
+            var waitMs = 0L
+            synchronized(lock) {
+                if (cancelled()) return false
+                val now = System.currentTimeMillis()
+                while (requests.isNotEmpty() && now - requests.first() >= SUBTITLE_RATE_WINDOW_MS) {
+                    requests.removeAt(0)
+                }
+                val allowedAt = maxOf(
+                    if (requests.size >= SUBTITLE_RATE_MAX_REQUESTS) {
+                        requests.first() + SUBTITLE_RATE_WINDOW_MS
+                    } else {
+                        0L
+                    },
+                    cooldownUntil
+                )
+                if (allowedAt <= now) {
+                    requests.add(now)
+                    persistLocked()
+                    return true
+                }
+                waitMs = allowedAt - now
+            }
+            if (cancelled()) return false
+            delay(minOf(maxOf(waitMs, 50L), 1000L))
+        }
+    }
+
+    fun noteRateLimited() {
+        synchronized(lock) {
+            val deadline = maxOf(cooldownUntil, System.currentTimeMillis() + SUBTITLE_RATE_WINDOW_MS)
+            cooldownUntil = deadline
+            try {
+                val file = cooldownFile ?: return
+                val parent = file.parentFile
+                if (parent != null && !parent.exists()) parent.mkdirs()
+                val content = deadline.toString()
+                val temp = File(parent, file.name + ".tmp")
+                temp.writeText(content, Charsets.UTF_8)
+                if (!temp.renameTo(file)) {
+                    file.writeText(content, Charsets.UTF_8)
+                    temp.delete()
+                }
+            } catch (e: Throwable) {
+                // Cooldown still works in memory if disk persistence fails.
+            }
+        }
+    }
 }
 
 private fun decodeSubtitlePayload(payload: String, token: String): String? {
@@ -859,7 +1462,8 @@ private fun buildVtt(cues: List<SubtitleCue>): String {
 }
 
 private object PodjavSubtitleServer {
-    private val entries = ConcurrentHashMap<String, SubtitleJob>()
+    private const val MAX_ENTRIES = 8
+    private val entries = ConcurrentHashMap<String, SubtitleTask>()
     private val sequence = AtomicLong(0)
     private var port = 0
     private var serverSocket: ServerSocket? = null
@@ -885,26 +1489,35 @@ private object PodjavSubtitleServer {
         return port
     }
 
-    fun publish(id: String, job: SubtitleJob): String? {
+    @Synchronized
+    fun obtain(id: String, factory: (String) -> SubtitleTask): SubtitleTask {
+        val key = PodjavSubtitleCache.sanitizeId(id)
+        val task = entries[key] ?: factory(key).also { entries[key] = it }
+        task.sequence = sequence.incrementAndGet()
+        return task
+    }
+
+    fun find(id: String): SubtitleTask? = entries[PodjavSubtitleCache.sanitizeId(id)]
+
+    fun publish(id: String, task: SubtitleTask): String? {
         val localPort = try {
             ensureStarted()
         } catch (e: Exception) {
             return null
         }
-        job.sequence = sequence.incrementAndGet()
-        val old = entries.put(id, job)
-        old?.cancelled = true
-        if (entries.size > 8) {
-            entries.entries
-                .filter { it.key != id }
-                .minByOrNull { it.value.sequence }
-                ?.let { oldest ->
-                    if (entries.remove(oldest.key, oldest.value)) {
-                        oldest.value.cancelled = true
-                    }
-                }
+        val key = PodjavSubtitleCache.sanitizeId(id)
+        synchronized(this) {
+            task.sequence = sequence.incrementAndGet()
+            entries[key] = task
+            while (entries.size > MAX_ENTRIES) {
+                val candidate = entries.entries
+                    .filter { it.key != key && !it.value.running }
+                    .minByOrNull { it.value.sequence }
+                    ?: break
+                if (!entries.remove(candidate.key, candidate.value)) break
+            }
         }
-        return "http://127.0.0.1:$localPort/$id.vtt"
+        return "http://127.0.0.1:$localPort/$key.vtt"
     }
 
     private fun handle(socket: Socket) {
@@ -925,9 +1538,13 @@ private object PodjavSubtitleServer {
             } else {
                 null
             }
-            val job = if (id != null) entries[id] else null
+            val task = if (id != null) {
+                entries[PodjavSubtitleCache.sanitizeId(id)]
+            } else {
+                null
+            }
             val out = socket.getOutputStream()
-            if (job == null) {
+            if (task == null) {
                 val body = "Not found".toByteArray(Charsets.UTF_8)
                 out.write(
                     ("HTTP/1.1 404 Not Found\r\n" +
@@ -953,35 +1570,17 @@ private object PodjavSubtitleServer {
             val headerText = "WEBVTT\n\n"
             out.write(headerText.toByteArray(Charsets.UTF_8))
             out.flush()
-            val headerChars = headerText.length
-            var bodyWritten = false
-            while (!bodyWritten) {
-                val snapshot = job.finalContent
-                if (snapshot != null) {
-                    if (snapshot.length > headerChars) {
-                        out.write(snapshot.substring(headerChars).toByteArray(Charsets.UTF_8))
-                        out.flush()
-                    }
-                    break
-                }
-                if (job.cancelled) break
-                if (!job.awaitDone(1500L)) {
-                    val ready = job.finalContent
-                    if (ready != null) {
-                        if (ready.length > headerChars) {
-                            out.write(ready.substring(headerChars).toByteArray(Charsets.UTF_8))
-                            out.flush()
-                        }
-                        bodyWritten = true
-                    } else if (job.cancelled) {
-                        break
-                    } else {
-                        // Kirim byte keepalive agar read timeout OkHttp (10 detik)
-                        // tidak memutus unduhan subtitle yang masih berjalan.
-                        out.write('\n'.code)
-                        out.flush()
-                    }
-                }
+            while (!task.initialReady) {
+                if (task.awaitInitialReady(1500L)) break
+                // Keepalive byte agar read timeout OkHttp tidak memutus respons
+                // selama batch segmen pertama masih diunduh.
+                out.write('\n'.code)
+                out.flush()
+            }
+            val snapshot = task.snapshot()
+            if (snapshot.length > headerText.length) {
+                out.write(snapshot.substring(headerText.length).toByteArray(Charsets.UTF_8))
+                out.flush()
             }
         } catch (e: Exception) {
             // Client disconnected or subtitle finished; ignore socket errors.
