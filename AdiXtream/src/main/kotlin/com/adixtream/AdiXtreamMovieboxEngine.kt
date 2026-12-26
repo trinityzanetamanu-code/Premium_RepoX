@@ -11,6 +11,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Headers
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -461,6 +462,8 @@ internal class AdiXtreamMovieboxEngine(private val name: String, private val tmd
         var legacyBootstrapAttempted = false
         val choices = linkedMapOf<String, PlaybackChoice>()
         val captionIds = linkedMapOf<Pair<String, String>, String>()
+        val captionFormats = mutableMapOf<Pair<String, String>, String>()
+        val detailPaths = mutableMapOf<String, String>()
         val subtitleUrls = linkedSetOf<String>()
         val validatedUrls = mutableMapOf<String, AdiXtreamMovieboxPlayback.Format>()
         val failedUrls = mutableSetOf<String>()
@@ -473,14 +476,14 @@ internal class AdiXtreamMovieboxEngine(private val name: String, private val tmd
             }
             return normalBearer
         }
-        fun webHeaders(host: String, referer: String): Map<String, String> =
-            mutableMapOf("User-Agent" to AdiXtreamMovieboxPlayback.WEB_UA,"Referer" to referer,
-                "Accept" to "application/json","x-client-info" to "{\"timezone\":\"Asia/Calcutta\"}",
-                "x-request-lang" to "en","x-source" to "").apply {
+        fun h5SessionHeaders(host: String, referer: String): Headers =
+            AdiXtreamMovieboxPlayback.h5Headers(
+                referer,
                 // API bearer is never forwarded to third-party web aliases or media.
-                if (host == "https://h5-api.aoneroom.com" && modernBearer != null)
-                    put("Authorization", "Bearer $modernBearer")
-            }
+                if (host == AdiXtreamMovieboxPlayback.webDomains.first() && modernBearer != null)
+                    "Bearer $modernBearer"
+                else null,
+            )
         suspend fun metadata(subject: String): JSONObject? {
             metadataContext[subject]?.takeIf { AdiXtreamMovieboxPlayback.text(it,"subjectId")==subject }?.let { return it }
             val url = "$api/wefeed-mobile-bff/subject-api/get?subjectId=$subject"
@@ -499,9 +502,15 @@ internal class AdiXtreamMovieboxEngine(private val name: String, private val tmd
                 AdiXtreamMovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second,subject)?.let { return it }
             }
             // Public H5 detail uses the same exact subject identity; never search/fuzzy-match another title.
+            // The H5 endpoint requires the browser fetch-patch headers.
             val host = AdiXtreamMovieboxPlayback.webDomains.first()
             val webUrl = "$host/wefeed-h5api-bff/detail?subjectId=$subject"
-            val web = playbackRequest(webUrl,webHeaders(host,"$host/"))
+            val web =
+                AdiXtreamMovieboxPlayback.h5Get(
+                    webUrl,
+                    h5SessionHeaders(host, "${AdiXtreamMovieboxPlayback.WEB_PAGE_HOST}/"),
+                )
+            Log.d(TAG, "[PLAYBACK-H5] detail subject=$subject HTTP=${web?.first}")
             return AdiXtreamMovieboxPlayback.metadata(web?.takeIf { it.first == 200 }?.second,subject)
         }
 
@@ -564,7 +573,17 @@ internal class AdiXtreamMovieboxEngine(private val name: String, private val tmd
                 if(valid==null) { failedUrls+=cacheKey;continue }
                 validatedUrls[cacheKey]=valid.format;completedGroups+=group
                 val captionKey=subject to stream.id
-                if(stream.id.isNotBlank() && captionKey !in captionIds) captionIds[captionKey]=stream.audio
+                if(stream.id.isNotBlank() && captionKey !in captionIds) {
+                    captionIds[captionKey]=stream.audio
+                    captionFormats[captionKey] =
+                        when {
+                            valid.format == AdiXtreamMovieboxPlayback.Format.DASH ||
+                                stream.format.equals("DASH", true) -> "DASH"
+                            valid.format == AdiXtreamMovieboxPlayback.Format.HLS ||
+                                stream.format.equals("HLS", true) -> "HLS"
+                            else -> "MP4"
+                        }
+                }
                 val key=AdiXtreamMovieboxPlayback.key(stream)
                 if(key in choices) continue
                 val choice=PlaybackChoice(stream,headers,referer,valid.format)
@@ -602,6 +621,7 @@ internal class AdiXtreamMovieboxEngine(private val name: String, private val tmd
             val detail = meta ?: initialDetail ?: JSONObject()
             val path = AdiXtreamMovieboxPlayback.detailPath(detail,subject)
             Log.d(TAG,"[PLAYBACK-H5] subject=$subject metadata=${meta != null} detailPathAvailable=${path.isNotBlank()} se=$se ep=$ep")
+            if (path.isNotBlank()) detailPaths[subject] = path
             val encodedPath = URLEncoder.encode(path,"UTF-8")
             val webDetail = AdiXtreamMovieboxPlayback.text(detail,"detailUrl")
             val fromDetail = if (AdiXtreamMovieboxPlayback.http(webDetail)) URI(webDetail).let { "${it.scheme}://${it.host}" } else null
@@ -611,13 +631,19 @@ internal class AdiXtreamMovieboxEngine(private val name: String, private val tmd
             for (host in hosts) {
                 val url = "$host/wefeed-h5api-bff/subject/play?${query(subject)}&detailPath=$encodedPath" +
                     "&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
-                val referer = "$host/movies/$encodedPath?id=$subject&type=/movie/detail&detailSe=&detailEp=&lang=en"
+                // The play endpoint ignores/rejects play-host referers; browser pages live on
+                // movieboxhd.net and media CDNs accept that same page origin.
+                val referer =
+                    "${AdiXtreamMovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
+                        "&type=/movie/detail&detailSe=&detailEp=&lang=en"
                 diagnostic("H5-PLAY-REQUEST","H5_REQUEST",subject)
-                val response = playbackRequest(url,webHeaders(host,referer))
+                val response = AdiXtreamMovieboxPlayback.h5Get(url, h5SessionHeaders(host, referer))
                 if(response==null) { diagnostic("H5-PLAY-RESPONSE","H5_REQUEST_FAILED",subject);continue }
+                Log.d(TAG, "[PLAYBACK-H5] play host=${URI(host).host} subject=$subject HTTP=${response.first}")
                 diagnostic("H5-PLAY-RESPONSE",if(response.first==200) "H5_RESPONSE" else "H5_REQUEST_FAILED",subject,
                     event=AdiXtreamMovieboxMedia.Event("H5-PLAY-RESPONSE","",java.net.URI(host).host,response.first))
-                if (response.first == 200 && collectStreams(response.second,subject,host,referer,audio,
+                if (response.first == 200 && collectStreams(response.second,subject,
+                        AdiXtreamMovieboxPlayback.WEB_PAGE_HOST,referer,audio,
                         if (subject == selected.subjectId) originalLanguage else "") > 0) {
                     preferredHost = host
                     break
@@ -637,6 +663,20 @@ internal class AdiXtreamMovieboxEngine(private val name: String, private val tmd
         // Each validated stream/resource ID owns its captions; the selected serial index is unchanged.
         for ((identity,audio) in captionIds) {
             val (subject,stream) = identity
+            val suffix =
+                audio.takeIf { it.isNotBlank() }
+                    ?.let { " (${AdiXtreamMovieboxPlayback.audioName(it)})" }
+                    .orEmpty()
+            var hasCaptions = false
+            suspend fun emit(raw: String) {
+                val entries = AdiXtreamMovieboxPlayback.captionEntries(raw)
+                if (entries.isEmpty()) return
+                hasCaptions = true
+                entries.forEach { (language,url) ->
+                    if (subtitleUrls.add(url))
+                        subtitleCallback(newSubtitleFile(language + suffix,url))
+                }
+            }
             val params = listOf(
                 "get-stream-captions" to "streamId=${URLEncoder.encode(stream,"UTF-8")}&subjectId=$subject",
                 "get-ext-captions" to "episode=0&resourceId=${URLEncoder.encode(stream,"UTF-8")}&subjectId=$subject")
@@ -652,9 +692,31 @@ internal class AdiXtreamMovieboxEngine(private val name: String, private val tmd
                     }
                 }
                 if (response == null || response.first != 200) continue
-                try { AdiXtreamMovieboxPlayback.captionEntries(response.second).forEach { (language,url) ->
-                    if (subtitleUrls.add(url)) subtitleCallback(newSubtitleFile(language + audio.takeIf { it.isNotBlank() }?.let { " (${AdiXtreamMovieboxPlayback.audioName(it)})" }.orEmpty(),url))
-                } } catch (_: Exception) { Log.d(TAG,"[SUBTITLE] invalid $endpoint response") }
+                try { emit(response.second) } catch (_: Exception) { Log.d(TAG,"[SUBTITLE] invalid $endpoint response") }
+            }
+            // The H5 caption endpoint is keyed by the stream resource ID and playback format.
+            if (!hasCaptions) {
+                val detailPath = detailPaths[subject].orEmpty()
+                val captionFormat = captionFormats[identity]
+                if (detailPath.isNotBlank() && !captionFormat.isNullOrBlank()) {
+                    val encodedPath = URLEncoder.encode(detailPath,"UTF-8")
+                    val captionReferer =
+                        "${AdiXtreamMovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
+                            "&type=/movie/detail&detailSe=&detailEp=&lang=en"
+                    val captionUrl =
+                        "${AdiXtreamMovieboxPlayback.WEB_PAGE_HOST}/wefeed-h5api-bff/subject/caption" +
+                            "?format=$captionFormat&id=${URLEncoder.encode(stream,"UTF-8")}" +
+                            "&subjectId=$subject&detailPath=$encodedPath"
+                    val response =
+                        AdiXtreamMovieboxPlayback.h5Get(
+                            captionUrl,
+                            h5SessionHeaders(AdiXtreamMovieboxPlayback.WEB_PAGE_HOST, captionReferer),
+                        )
+                    if (response?.first == 200) {
+                        try { emit(response.second) } catch (_: Exception) { Log.d(TAG,"[SUBTITLE] invalid H5 caption response") }
+                    }
+                    Log.d(TAG,"[SUBTITLE] H5 subject=$subject HTTP=${response?.first}")
+                }
             }
         }
         if (choices.isEmpty()) Log.e(TAG,"[PLAYBACK-H5] no validated resource subject=${selected.subjectId} se=$se ep=$ep")
