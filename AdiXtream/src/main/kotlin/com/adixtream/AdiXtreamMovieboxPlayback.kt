@@ -27,9 +27,10 @@ internal object AdiXtreamMovieboxPlayback {
     private const val H5_CLIENT_INFO = "{\"timezone\":\"Asia/Calcutta\"}"
     private const val H5_GUARD_URL = "h5sec\u00a0"
     private const val H5_GUARD_THIEF = "everyday\u00a0"
+    private const val H5_PLAY_GUARD_THIEF = "everyday1\u00a0"
 
     /** Exact H5 browser headers; the trailing NBSP values are required by the play endpoint. */
-    fun h5Headers(referer: String, authorization: String? = null): Headers {
+    fun h5Headers(referer: String, authorization: String? = null, play: Boolean = false): Headers {
         val values =
             mutableListOf(
                 "User-Agent",
@@ -49,6 +50,10 @@ internal object AdiXtreamMovieboxPlayback {
                 "x-fetch-thief",
                 H5_GUARD_THIEF,
             )
+        if (play) {
+            values += "x-fetch-thief1"
+            values += H5_PLAY_GUARD_THIEF
+        }
         if (
             !authorization.isNullOrBlank() &&
                 !authorization.contains('\r') &&
